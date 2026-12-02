@@ -60,6 +60,8 @@ try {
   const firstExport = JSON.parse(await fs.readFile(outputPath, "utf8"));
   assert.equal(firstExport.type, "sub2api-data");
   assert.equal(firstExport.accounts?.[0]?.credentials?.email, "add-phone-page@example.com");
+  assert.equal(firstExport.accounts?.[0]?.credentials?.plan_type, "self_serve_business_prolite");
+  assert.equal(firstExport.accounts?.[0]?.credentials?.subscription_expires_at, "2026-12-02T07:41:49+00:00");
 
   const passwordAddResultPath = path.join(tempRoot, "password-add-result.json");
   const newPassword = "Added_Test_4826!";
@@ -164,6 +166,27 @@ try {
   const refreshedExport = JSON.parse(await fs.readFile(outputPath, "utf8"));
   assert.equal(refreshedExport.type, "sub2api-data");
   assert.equal(refreshedExport.accounts?.[0]?.credentials?.refresh_token, "mock-refresh-token");
+  assert.equal(refreshedExport.accounts?.[0]?.credentials?.plan_type, "self_serve_business_prolite");
+  assert.equal(refreshedExport.accounts?.[0]?.credentials?.subscription_expires_at, "2026-12-02T07:41:49+00:00");
+
+  // Verify refresh updates plan_type to free and clears stale subscription_expires_at on downgrade.
+  const downgradeSourcePath = path.join(tempRoot, "downgrade-source.json");
+  const downgradeInput = structuredClone(refreshedExport);
+  downgradeInput.accounts[0].credentials.refresh_token = "mock-downgrade-free-refresh-token";
+  await fs.writeFile(downgradeSourcePath, `${JSON.stringify(downgradeInput, null, 2)}\n`);
+  const downgradeRefresh = await runNode([
+    path.join(projectRoot, "src", "protocol-login.mjs"),
+    "--refresh-sub2api",
+    downgradeSourcePath,
+    "--sub2api-out",
+    downgradeSourcePath,
+    "--auth-base",
+    baseUrl,
+  ]);
+  assert.equal(downgradeRefresh.code, 0, processFailure("OAuth downgrade refresh", downgradeRefresh));
+  const downgradedExport = JSON.parse(await fs.readFile(downgradeSourcePath, "utf8"));
+  assert.equal(downgradedExport.accounts?.[0]?.credentials?.plan_type, "free");
+  assert.equal(Object.hasOwn(downgradedExport.accounts?.[0]?.credentials || {}, "subscription_expires_at"), false);
 
   const riskOutputPath = path.join(tempRoot, "risk-sub2api.json");
   const riskLogin = await runNode([

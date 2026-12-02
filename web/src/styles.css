@@ -418,6 +418,24 @@ tbody tr:last-child td { border-bottom: 0; }
 .account-cell .mail-mode.error { color: var(--danger); background: var(--danger-soft); }
 .account-cell .mail-mode.password-mode { color: var(--blue); background: var(--blue-soft); }
 .account-cell .mail-mode.unknown-mode { color: var(--amber); background: var(--amber-soft); }
+.plan-type-badge {
+  max-width: 100%;
+  margin-top: 6px;
+  padding: 2px 7px;
+  display: inline-block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  color: #4a5568;
+  background: #edf1f5;
+  cursor: default;
+}
+.plan-type-badge.plan-free { color: #69716f; background: #eff1f0; }
+.plan-type-badge.plan-plus { color: var(--green-strong); background: var(--green-soft); }
+.plan-type-badge.plan-pro { color: var(--blue); background: var(--blue-soft); }
 
 .status-badge {
   min-height: 25px;

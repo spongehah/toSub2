@@ -1713,6 +1713,8 @@ async function buildSub2apiOauthExport({
   const email = claims.email || "";
   const chatgptAccountId = claims.sid || "";
   const chatgptUserId = authClaims.user_id || claims.sub || "";
+  // Step 1: extract plan_type and subscription_expires_at from id_token/access_token for Sub2API export.
+  const { planType, subscriptionExpiresAt } = extractOpenAiSubscriptionMetadata(tokenSet.id_token, tokenSet.access_token);
   const account = {
     name: accountName || buildAccountName(email),
     platform: "openai",
@@ -1723,6 +1725,8 @@ async function buildSub2apiOauthExport({
       email,
       id_token: tokenSet.id_token,
       refresh_token: tokenSet.refresh_token,
+      ...(planType ? { plan_type: planType } : {}),
+      ...(subscriptionExpiresAt ? { subscription_expires_at: subscriptionExpiresAt } : {}),
     },
     extra: {
       account_id: chatgptAccountId,
@@ -1844,6 +1848,15 @@ async function refreshSub2apiOauthExport({ authBase, sourcePath, targetPath, fal
     } catch {
       // Keep the existing account metadata if the provider omits or changes the ID token format.
     }
+  }
+
+  // Update plan_type and subscription_expires_at after token refresh, clearing stale expiry when downgraded.
+  const { planType, subscriptionExpiresAt, hasAuthClaims } = extractOpenAiSubscriptionMetadata(credentials.id_token, credentials.access_token);
+  if (planType) credentials.plan_type = planType;
+  if (subscriptionExpiresAt) {
+    credentials.subscription_expires_at = subscriptionExpiresAt;
+  } else if (hasAuthClaims) {
+    delete credentials.subscription_expires_at;
   }
 
   data.type = "sub2api-data";
@@ -2004,6 +2017,30 @@ function decodeJwtPayload(jwt) {
   const [, payload] = String(jwt).split(".");
   if (!payload) throw new Error("Invalid id_token JWT.");
   return JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+}
+
+function decodeJwtPayloadSafe(jwt) {
+  try {
+    const parsed = decodeJwtPayload(jwt);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function extractOpenAiSubscriptionMetadata(idToken, accessToken) {
+  const idClaims = decodeJwtPayloadSafe(idToken);
+  const accessClaims = decodeJwtPayloadSafe(accessToken);
+  const idAuth = idClaims?.["https://api.openai.com/auth"];
+  const accessAuth = accessClaims?.["https://api.openai.com/auth"];
+  const planType = String(idAuth?.chatgpt_plan_type || accessAuth?.chatgpt_plan_type || "").trim();
+  const rawActiveUntil = String(idAuth?.chatgpt_subscription_active_until || accessAuth?.chatgpt_subscription_active_until || "").trim();
+  const subscriptionExpiresAt = rawActiveUntil && Number.isFinite(Date.parse(rawActiveUntil)) ? rawActiveUntil : "";
+  const hasAuthClaims = Boolean(
+    (idAuth && typeof idAuth === "object" && idAuth.chatgpt_plan_type)
+    || (accessAuth && typeof accessAuth === "object" && accessAuth.chatgpt_plan_type),
+  );
+  return { planType, subscriptionExpiresAt, hasAuthClaims };
 }
 
 function buildAccountName(email) {

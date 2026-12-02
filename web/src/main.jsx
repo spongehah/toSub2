@@ -2224,6 +2224,7 @@ function JobRow({ job, token, expanded, onToggleLogs, onError, selected, onSelec
           <div className="account-details"><strong>{job.email}</strong><span>{shortId(job.id)}</span></div>
           <LoginMethodBadge job={job} />
         </div>
+        <PlanTypeBadge planType={job.planType} subscriptionExpiresAt={job.subscriptionExpiresAt} />
       </td>
       <td>
         <StatusBadge status={job.status} />
@@ -2470,6 +2471,41 @@ function RepairEligibilityBadge({ job }) {
     >
       {eligible ? <ShieldCheck size={12} /> : <CircleAlert size={12} />}
       {eligible ? "可自动修复" : "不可自动修复"}
+    </span>
+  );
+}
+
+function formatSubscriptionExpiry(value) {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  return new Intl.DateTimeFormat("zh-CN", {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).format(date);
+}
+
+function planTypeTone(planType) {
+  const key = String(planType || "").trim().toLowerCase();
+  if (!key) return "neutral";
+  if (key === "free") return "free";
+  if (key === "plus") return "plus";
+  if (key.includes("pro") || key.includes("business") || key.includes("team") || key.includes("enterprise")) return "pro";
+  return "neutral";
+}
+
+function PlanTypeBadge({ planType, subscriptionExpiresAt }) {
+  const normalized = String(planType || "").trim();
+  if (!normalized) return null;
+  const formattedExpiry = formatSubscriptionExpiry(subscriptionExpiresAt);
+  const title = formattedExpiry ? `套餐：${normalized}\n到期：${formattedExpiry}` : `套餐：${normalized}`;
+  return (
+    <span className={`plan-type-badge plan-${planTypeTone(normalized)}`} title={title}>
+      {normalized}
     </span>
   );
 }

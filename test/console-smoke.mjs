@@ -254,12 +254,26 @@ try {
 
   let job = await waitForJob(headers, jobId, (value) => value.status === "completed");
   assert.equal(job.canDownload, true);
+  assert.equal(job.planType, "plus");
+  assert.equal(job.subscriptionExpiresAt, "2026-12-15T00:00:00+00:00");
 
   const downloadResponse = await fetch(`${baseUrl}/api/jobs/${jobId}/download`, { headers });
   assert.equal(downloadResponse.status, 200);
   const download = await downloadResponse.json();
   assert.equal(download.type, "sub2api-data");
   assert.equal(download.accounts?.[0]?.credentials?.email, "cross-platform@example.com");
+  assert.equal(download.accounts?.[0]?.credentials?.plan_type, "plus");
+  assert.equal(download.accounts?.[0]?.credentials?.subscription_expires_at, "2026-12-15T00:00:00+00:00");
+
+  const batchDownloadResponse = await fetch(`${baseUrl}/api/jobs/download-batch`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ ids: [jobId] }),
+  });
+  assert.equal(batchDownloadResponse.status, 200);
+  const batchDownload = await batchDownloadResponse.json();
+  assert.equal(batchDownload.accounts?.[0]?.credentials?.plan_type, "plus");
+  assert.equal(batchDownload.accounts?.[0]?.credentials?.subscription_expires_at, "2026-12-15T00:00:00+00:00");
 
   const regenerateResponse = await fetch(`${baseUrl}/api/jobs/${jobId}/regenerate`, {
     method: "POST",
@@ -675,6 +689,8 @@ try {
   assert.equal(uploadedAccounts[0].extra.codex_fingerprint_mode, "full");
   assert.deepEqual(uploadedAccounts[0].credentials.model_mapping, { "gpt-5": "gpt-5", "gpt-5-mini": "gpt-5-mini" });
   assert.equal(uploadedAccounts[0].credentials.email, "account-profile@example.com");
+  assert.equal(uploadedAccounts[0].credentials.plan_type, "plus");
+  assert.equal(uploadedAccounts[0].credentials.subscription_expires_at, "2026-12-15T00:00:00+00:00");
 
   const legacyUploadResponse = await fetch(`${baseUrl}/api/sub2api/upload`, {
     method: "POST",
@@ -1007,6 +1023,8 @@ try {
   assert.equal(clearRemoteCounts.get(91), 2);
   assert.equal(scheduledRemoteAccounts.get(91), true);
   assert.match(updatedRemoteAccounts.get(91).credentials.access_token, /^test-access-password-mail@example\.com$/);
+  assert.equal(updatedRemoteAccounts.get(91).credentials.plan_type, "plus");
+  assert.equal(updatedRemoteAccounts.get(91).credentials.subscription_expires_at, "2026-12-15T00:00:00+00:00");
   assert.deepEqual(updatedRemoteAccounts.get(91).credentials.model_mapping, { "gpt-5": "gpt-5" });
   assert.deepEqual(updatedRemoteAccounts.get(91).extra, {
     existing_setting: "preserved",
@@ -1033,6 +1051,8 @@ try {
     "更新操作必须按勾选分组、不带状态过滤读取账号",
   );
   assert.match(updatedRemoteAccounts.get(91).credentials.access_token, /^test-access-password-mail@example\.com$/);
+  assert.equal(updatedRemoteAccounts.get(91).credentials.plan_type, "plus");
+  assert.equal(updatedRemoteAccounts.get(91).credentials.subscription_expires_at, "2026-12-15T00:00:00+00:00");
   assert.deepEqual(updatedRemoteAccounts.get(91).credentials.model_mapping, { "gpt-5": "gpt-5" });
   assert.deepEqual(updatedRemoteAccounts.get(91).extra, {
     existing_setting: "preserved",
@@ -1267,13 +1287,24 @@ try {
 
   const resurrectId = "99999999-9999-4999-8999-999999999999";
   const resurrectEmail = "resurrect-check@example.com";
+  const legacyJwtPayload = Buffer.from(JSON.stringify({
+    email: resurrectEmail,
+    "https://api.openai.com/auth": {
+      chatgpt_plan_type: "pro",
+      chatgpt_subscription_active_until: "2026-12-20T00:00:00+00:00",
+    },
+  })).toString("base64url");
   const writeResurrectJob = async () => {
     const dir = path.join(outputRoot, resurrectId);
     await fs.mkdir(dir, { recursive: true });
     await fs.writeFile(path.join(dir, "sub2api-import-oauth.json"), JSON.stringify({
       type: "sub2api-data",
       version: 1,
-      accounts: [{ name: `oauth---${resurrectEmail}`, credentials: { email: resurrectEmail, access_token: "late-write" }, extra: { email: resurrectEmail } }],
+      accounts: [{
+        name: `oauth---${resurrectEmail}`,
+        credentials: { email: resurrectEmail, access_token: "late-write", id_token: `e30.${legacyJwtPayload}.sig` },
+        extra: { email: resurrectEmail },
+      }],
     }));
     await fs.writeFile(path.join(dir, "job-meta.json"), JSON.stringify({
       version: 1,
@@ -1298,7 +1329,13 @@ try {
   };
   await writeResurrectJob();
   await delay(2_200);
-  assert.equal((await findResurrectJob()).pagination.total, 1, "新输出目录应被同步导入");
+  const resurrectedQuery = await findResurrectJob();
+  assert.equal(resurrectedQuery.pagination.total, 1, "新输出目录应被同步导入");
+  assert.equal(resurrectedQuery.jobs[0].planType, "pro");
+  assert.equal(resurrectedQuery.jobs[0].subscriptionExpiresAt, "2026-12-20T00:00:00+00:00");
+  const legacyDownload = await fetch(`${baseUrl}/api/jobs/${resurrectId}/download`, { headers }).then((res) => res.json());
+  assert.equal(legacyDownload.accounts?.[0]?.credentials?.plan_type, "pro");
+  assert.equal(legacyDownload.accounts?.[0]?.credentials?.subscription_expires_at, "2026-12-20T00:00:00+00:00");
   const resurrectDeleteResponse = await fetch(`${baseUrl}/api/jobs/delete-batch`, {
     method: "POST",
     headers,

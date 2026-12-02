@@ -184,6 +184,8 @@ try {
   assert.deepEqual(requests[0].body.extra, { codex_fingerprint_mode: "full" });
   assert.equal(requests[0].body.type, "oauth");
   assert.equal(requests[0].body.credentials.email, explicit.email);
+  assert.equal(requests[0].body.credentials.plan_type, "plus");
+  assert.equal(requests[0].body.credentials.subscription_expires_at, "2026-12-15T00:00:00+00:00");
   assert.equal(requests[2].body.schedulable, true);
 
   // The lookup is a single server-filtered request; only the first/newest result is updated.
@@ -277,6 +279,8 @@ try {
     assert.equal(remote.error_message, original.error_message);
     assert.equal(remote.credentials.custom_credential, "preserve-credential");
     assert.equal(remote.credentials.access_token, `test-access-${email}`);
+    assert.equal(remote.credentials.plan_type, "plus");
+    assert.equal(remote.credentials.subscription_expires_at, "2026-12-15T00:00:00+00:00");
     assert.deepEqual(remote.extra, { custom_setting: "preserve-me", codex_fingerprint_mode: "full" });
     assert.deepEqual(requests.map((request) => [request.method, request.pathname]), [
       ["GET", `/api/v1/admin/accounts/${id}`],

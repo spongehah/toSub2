@@ -9,6 +9,21 @@ const idTokenPayload = Buffer.from(JSON.stringify({
   email: "add-phone-page@example.com",
   sid: "mock-account-id",
   sub: "mock-user-id",
+  "https://api.openai.com/auth": {
+    user_id: "mock-user-id",
+    chatgpt_plan_type: "self_serve_business_prolite",
+    chatgpt_subscription_active_until: "2026-12-02T07:41:49+00:00",
+  },
+})).toString("base64url");
+
+const freeIdTokenPayload = Buffer.from(JSON.stringify({
+  email: "add-phone-page@example.com",
+  sid: "mock-account-id",
+  sub: "mock-user-id",
+  "https://api.openai.com/auth": {
+    user_id: "mock-user-id",
+    chatgpt_plan_type: "free",
+  },
 })).toString("base64url");
 
 let lastLoginHint = "";
@@ -240,10 +255,14 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { continue_url: callback.toString() });
   }
   if (req.method === "POST" && url.pathname === "/oauth/token") {
+    const form = new URLSearchParams(body);
+    const payload = form.get("refresh_token") === "mock-downgrade-free-refresh-token"
+      ? freeIdTokenPayload
+      : idTokenPayload;
     return sendJson(res, 200, {
       access_token: "mock-access-token",
       refresh_token: "mock-refresh-token",
-      id_token: `e30.${idTokenPayload}.signature`,
+      id_token: `e30.${payload}.signature`,
     });
   }
   return sendJson(res, 404, { error: "not found" });

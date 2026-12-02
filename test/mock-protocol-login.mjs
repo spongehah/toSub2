@@ -278,6 +278,18 @@ try {
 
 async function writeCompleted(outputPath, email, tokenPrefix = "test") {
   await fs.mkdir(path.dirname(outputPath), { recursive: true });
+  const planType = "plus";
+  const subscriptionExpiresAt = "2026-12-15T00:00:00+00:00";
+  const idTokenPayload = Buffer.from(JSON.stringify({
+    email,
+    sid: `test-account-${email}`,
+    sub: `user-${email}`,
+    "https://api.openai.com/auth": {
+      user_id: `user-${email}`,
+      chatgpt_plan_type: planType,
+      chatgpt_subscription_active_until: subscriptionExpiresAt,
+    },
+  })).toString("base64url");
   const account = {
     name: email,
     platform: "openai",
@@ -286,8 +298,10 @@ async function writeCompleted(outputPath, email, tokenPrefix = "test") {
       access_token: `${tokenPrefix}-access-${email}`,
       chatgpt_account_id: `test-account-${email}`,
       email,
-      id_token: `${tokenPrefix}-id-${email}`,
+      id_token: `e30.${idTokenPayload}.signature`,
       refresh_token: `${tokenPrefix}-refresh-${email}`,
+      plan_type: planType,
+      subscription_expires_at: subscriptionExpiresAt,
     },
     extra: { email },
     concurrency: 10,

@@ -839,6 +839,8 @@ async function startJob(email, credentials = {}, proxyUrl = null, { registerOnly
     lastOperationAt: createdAt,
     lastOperationType: "initial_authorization",
     completedAt: null,
+    planType: null,
+    subscriptionExpiresAt: null,
     outputPath,
     checkpointPath,
     totpResultPath,
@@ -1098,6 +1100,7 @@ async function handleChildClose(job, { code, signal, mode, runId }) {
   }
   if (code === 0 && job.resultSaved && (await fileExists(job.outputPath))) {
     if (mode === "full") completeAuthorizationAutomationAttempt(job);
+    await syncJobSubscriptionMetadataFromOutput(job);
     job.loginCheckpointAvailable = false;
     job.status = "completed";
     job.prompt = "授权完成，可以下载导入文件";
@@ -2562,7 +2565,15 @@ async function downloadResult(res, job) {
     return;
   }
   const safeEmail = job.email.replace(/[^a-zA-Z0-9@._+-]/g, "_");
-  const data = await fsPromises.readFile(job.outputPath);
+  const raw = await fsPromises.readFile(job.outputPath);
+  let data = raw;
+  try {
+    const parsed = JSON.parse(raw.toString("utf8"));
+    if (parsed?.type === "sub2api-data" && Array.isArray(parsed.accounts)) {
+      parsed.accounts = parsed.accounts.map(enrichSub2ApiAccountSubscription);
+      data = Buffer.from(`${JSON.stringify(parsed, null, 2)}\n`);
+    }
+  } catch {}
   res.writeHead(200, {
     "content-type": "application/json; charset=utf-8",
     "content-disposition": `attachment; filename="${safeEmail}-sub2api-import-oauth-${downloadTimestamp()}.json"`,
@@ -2593,7 +2604,7 @@ async function downloadBatchResult(res, ids) {
     if (data.type !== "sub2api-data" || !Array.isArray(data.accounts)) {
       throw httpError(409, `${job.email} 的导入文件格式不正确`);
     }
-    accounts.push(...data.accounts);
+    accounts.push(...data.accounts.map(enrichSub2ApiAccountSubscription));
     if (Array.isArray(data.proxies)) proxies.push(...data.proxies);
   }
 
@@ -2623,7 +2634,7 @@ async function buildSub2ApiUploadPayload(downloadable) {
     if (data.type !== "sub2api-data" || !Array.isArray(data.accounts)) {
       throw httpError(409, `${job.email} 的导入文件格式不正确`);
     }
-    accounts.push(...data.accounts);
+    accounts.push(...data.accounts.map(enrichSub2ApiAccountSubscription));
     if (Array.isArray(data.proxies)) proxies.push(...data.proxies);
   }
   return {
@@ -3564,10 +3575,82 @@ function isSub2ApiAccountInMonitoredGroups(account, groupIds) {
   return groupIds.some((id) => accountGroupIds.includes(Number(id)));
 }
 
+function decodeJwtPayloadSafe(jwt) {
+  if (!jwt || typeof jwt !== "string") return null;
+  const [, payload] = jwt.split(".");
+  if (!payload) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function extractAccountSubscriptionMetadata(account) {
+  const credentials = account?.credentials && typeof account.credentials === "object" ? account.credentials : {};
+  const directPlanType = String(credentials.plan_type || "").trim();
+  const rawDirectExpiry = String(credentials.subscription_expires_at || "").trim();
+  const directExpiresAt = rawDirectExpiry && Number.isFinite(Date.parse(rawDirectExpiry)) ? rawDirectExpiry : "";
+
+  const idClaims = decodeJwtPayloadSafe(credentials.id_token);
+  const accessClaims = decodeJwtPayloadSafe(credentials.access_token);
+  const idAuth = idClaims?.["https://api.openai.com/auth"];
+  const accessAuth = accessClaims?.["https://api.openai.com/auth"];
+
+  const jwtPlanType = String(idAuth?.chatgpt_plan_type || accessAuth?.chatgpt_plan_type || "").trim();
+  const rawJwtExpiry = String(idAuth?.chatgpt_subscription_active_until || accessAuth?.chatgpt_subscription_active_until || "").trim();
+  const jwtExpiresAt = rawJwtExpiry && Number.isFinite(Date.parse(rawJwtExpiry)) ? rawJwtExpiry : "";
+  const hasJwtAuthClaims = Boolean(
+    (idAuth && typeof idAuth === "object" && idAuth.chatgpt_plan_type)
+    || (accessAuth && typeof accessAuth === "object" && accessAuth.chatgpt_plan_type),
+  );
+
+  return {
+    planType: directPlanType || jwtPlanType,
+    subscriptionExpiresAt: directExpiresAt || jwtExpiresAt,
+    hasJwtAuthClaims,
+    jwtHasSubscriptionExpiry: Boolean(jwtExpiresAt),
+  };
+}
+
+function enrichSub2ApiAccountSubscription(account) {
+  if (!account || typeof account !== "object") return account;
+  const { planType, subscriptionExpiresAt } = extractAccountSubscriptionMetadata(account);
+  const baseCredentials = account.credentials && typeof account.credentials === "object" ? account.credentials : null;
+  if (!baseCredentials) return account;
+  if (!planType && !subscriptionExpiresAt) return account;
+  const credentials = { ...baseCredentials };
+  if (planType && !String(credentials.plan_type || "").trim()) credentials.plan_type = planType;
+  if (subscriptionExpiresAt && !String(credentials.subscription_expires_at || "").trim()) {
+    credentials.subscription_expires_at = subscriptionExpiresAt;
+  }
+  return { ...account, credentials };
+}
+
+async function syncJobSubscriptionMetadataFromOutput(job) {
+  try {
+    const raw = await fsPromises.readFile(job.outputPath, "utf8");
+    const parsed = JSON.parse(raw);
+    const account = Array.isArray(parsed?.accounts) ? parsed.accounts[0] : null;
+    if (!account) return;
+    const { planType, subscriptionExpiresAt, hasJwtAuthClaims } = extractAccountSubscriptionMetadata(account);
+    if (planType) job.planType = planType;
+    if (subscriptionExpiresAt) {
+      job.subscriptionExpiresAt = subscriptionExpiresAt;
+    } else if (hasJwtAuthClaims) {
+      job.subscriptionExpiresAt = null;
+    }
+  } catch {}
+}
+
 function sub2ApiAccountMonitorWindowHours(account, planMonitorWindows) {
-  // 按 credentials.plan_type 选择小时数，未匹配时使用 default；null 表示不限制账号创建时间
+  // 按 credentials.plan_type 选择小时数（缺失时尝试从 JWT 解析），未匹配时使用 default；null 表示不限制账号创建时间
   if (!planMonitorWindows || typeof planMonitorWindows !== "object") return null;
-  const planType = String(account?.credentials?.plan_type || "").trim().toLowerCase();
+  const planType = (
+    String(account?.credentials?.plan_type || "").trim()
+    || extractAccountSubscriptionMetadata(account).planType
+  ).toLowerCase();
   const hours = planType && Object.prototype.hasOwnProperty.call(planMonitorWindows, planType)
     ? planMonitorWindows[planType]
     : planMonitorWindows.default;
@@ -3622,11 +3705,19 @@ function finishSub2ApiAutoRepairSuccess(job) {
 async function updateSub2ApiAccountCredentials(config, remoteAccount, localAccount, restoreState = true) {
   const accountId = Number(remoteAccount?.id);
   if (!Number.isSafeInteger(accountId) || accountId <= 0) return false;
+  const enrichedLocal = enrichSub2ApiAccountSubscription(localAccount);
+  const subscriptionMeta = extractAccountSubscriptionMetadata(enrichedLocal);
   // 与号池巡检保持一致：远端已有配置为基础，仅覆盖本地新凭据和 Codex 指纹模式
   const credentials = {
     ...(remoteAccount.credentials && typeof remoteAccount.credentials === "object" ? remoteAccount.credentials : {}),
-    ...(localAccount?.credentials && typeof localAccount.credentials === "object" ? localAccount.credentials : {}),
+    ...(enrichedLocal?.credentials && typeof enrichedLocal.credentials === "object" ? enrichedLocal.credentials : {}),
   };
+  if (subscriptionMeta.planType) credentials.plan_type = subscriptionMeta.planType;
+  if (subscriptionMeta.subscriptionExpiresAt) {
+    credentials.subscription_expires_at = subscriptionMeta.subscriptionExpiresAt;
+  } else if (subscriptionMeta.hasJwtAuthClaims && !subscriptionMeta.jwtHasSubscriptionExpiry) {
+    delete credentials.subscription_expires_at;
+  }
   const extra = {
     ...(remoteAccount.extra && typeof remoteAccount.extra === "object" ? remoteAccount.extra : {}),
     codex_fingerprint_mode: config.codexFingerprintMode,
@@ -3648,9 +3739,10 @@ async function updateSub2ApiAccountCredentials(config, remoteAccount, localAccou
 }
 
 async function applySub2ApiOAuthCredentials(config, accountId, localAccount, restoreState = true) {
+  const enrichedLocal = enrichSub2ApiAccountSubscription(localAccount);
   // 导出文件把 user ID 放在 extra；OAuth 管理接口使用 credentials 中的同一身份字段。
-  const credentials = { ...localAccount.credentials };
-  const userId = String(credentials.chatgpt_user_id || localAccount.extra?.chatgpt_user_id || "").trim();
+  const credentials = { ...enrichedLocal.credentials };
+  const userId = String(credentials.chatgpt_user_id || enrichedLocal.extra?.chatgpt_user_id || "").trim();
   if (userId) credentials.chatgpt_user_id = userId;
   if (!restoreState) {
     const remoteAccount = await getSub2ApiAccount(config, accountId);
@@ -3660,7 +3752,7 @@ async function applySub2ApiOAuthCredentials(config, accountId, localAccount, res
     }
     const remoteUserId = String(remoteAccount.credentials?.chatgpt_user_id || remoteAccount.extra?.chatgpt_user_id || "").trim();
     const remoteEmail = sub2ApiAccountEmail(remoteAccount);
-    const localEmail = sub2ApiAccountEmail(localAccount);
+    const localEmail = sub2ApiAccountEmail(enrichedLocal);
     if ((remoteUserId && userId && remoteUserId !== userId)
       || (remoteEmail && localEmail && remoteEmail !== localEmail)
       || (!(remoteUserId && userId) && !(remoteEmail && localEmail))) {
@@ -3668,7 +3760,7 @@ async function applySub2ApiOAuthCredentials(config, accountId, localAccount, res
     }
     // 不调用专用 OAuth 应用、清错或调度接口，避免它们恢复账号状态。
     credentials._token_version = Date.now();
-    return updateSub2ApiAccountCredentials(config, remoteAccount, { ...localAccount, credentials }, false);
+    return updateSub2ApiAccountCredentials(config, remoteAccount, { ...enrichedLocal, credentials }, false);
   }
   const payload = await requestSub2Api(config, `/api/v1/admin/accounts/${accountId}/apply-oauth-credentials`, {
     method: "POST",
@@ -3838,6 +3930,8 @@ function publicJob(job) {
     lastOperationAt: job.lastOperationAt || job.createdAt,
     lastOperationType: job.lastOperationType || "initial_authorization",
     completedAt: job.completedAt,
+    planType: job.planType || null,
+    subscriptionExpiresAt: job.subscriptionExpiresAt || null,
     lastError: job.lastError,
     canDownload: Boolean(job.resultSaved),
     loginMode: job.loginMode || (job.mailApiUrl ? "email_otp" : "manual"),
@@ -4262,6 +4356,7 @@ async function syncCompletedOutputs(force = false) {
         const data = JSON.parse(raw);
         if (data.type !== "sub2api-data" || !Array.isArray(data.accounts) || !data.accounts.length) throw new Error("invalid output");
         const account = data.accounts[0];
+        const subscriptionMeta = extractAccountSubscriptionMetadata(account);
         const email = metadata.email || account?.credentials?.email || account?.extra?.email || account?.name || `restored-${entry.name}`;
         const mailApiUrl = validateMailApiUrl(metadata.mail_api_url) ? metadata.mail_api_url : null;
         let storedCredentials = await loadStoredLoginCredentials(email);
@@ -4290,6 +4385,8 @@ async function syncCompletedOutputs(force = false) {
           lastOperationAt: metadata.last_operation_at || metadata.created_at || completedAt,
           lastOperationType: metadata.last_operation_type || "initial_authorization",
           completedAt: metadata.completed_at || completedAt,
+          planType: subscriptionMeta.planType || metadata.plan_type || null,
+          subscriptionExpiresAt: subscriptionMeta.subscriptionExpiresAt || metadata.subscription_expires_at || null,
           outputPath,
           checkpointPath,
           totpResultPath,
@@ -4375,6 +4472,8 @@ async function syncCompletedOutputs(force = false) {
           lastOperationAt: metadata.last_operation_at || metadata.created_at || restoredAt,
           lastOperationType: metadata.last_operation_type || "initial_authorization",
           completedAt: null,
+          planType: metadata.plan_type || null,
+          subscriptionExpiresAt: metadata.subscription_expires_at || null,
           outputPath,
           checkpointPath,
           totpResultPath,
@@ -4467,6 +4566,8 @@ async function syncCompletedOutputs(force = false) {
           lastOperationAt: metadata.last_operation_at || metadata.created_at || restoredAt,
           lastOperationType: metadata.last_operation_type || "initial_authorization",
           completedAt: metadata.completed_at || null,
+          planType: metadata.plan_type || null,
+          subscriptionExpiresAt: metadata.subscription_expires_at || null,
           outputPath,
           checkpointPath,
           totpResultPath,
@@ -5425,6 +5526,8 @@ async function saveJobMetadata(job) {
         last_error: job.lastError || null,
         result_saved: Boolean(job.resultSaved),
         completed_at: job.completedAt || null,
+        plan_type: job.planType || null,
+        subscription_expires_at: job.subscriptionExpiresAt || null,
         attempt: Number(job.attempt || 1),
         security_check_required: Boolean(job.securityCheckRequired),
         queued_mode: job.queuedMode || null,
