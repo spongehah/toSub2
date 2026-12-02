@@ -21,7 +21,6 @@ import { DirectTlsProfileProbe, proxySupportsSessionRotation, TlsFingerprintTran
 
 const DEFAULT_HOST = "127.0.0.1";
 const DEFAULT_PORT = 4399;
-const MAX_ACTIVE_JOBS = 20;
 const DEFAULT_TLS_PROFILE = "chrome150";
 const MAX_BATCH_JOBS = 500;
 const MAX_PROXY_RISK_RETRIES = 10;
@@ -62,6 +61,11 @@ const SMS_POLL_TIMEOUT_MS = Number(process.env.SMS_POLL_TIMEOUT_MS || process.en
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const TOOL_ROOT = path.resolve(__dirname, "..");
 loadEnvFile(path.join(TOOL_ROOT, ".env"));
+// 并发上限在加载 .env 后读取；未配置或无效时保持默认 20。
+const configuredMaxActiveJobs = Number(process.env.ONBOARDING_MAX_ACTIVE_JOBS);
+const MAX_ACTIVE_JOBS = Number.isSafeInteger(configuredMaxActiveJobs) && configuredMaxActiveJobs > 0
+  ? configuredMaxActiveJobs
+  : 20;
 const WEB_ROOT = path.join(TOOL_ROOT, "web");
 const PROTOCOL_SCRIPT = path.resolve(process.env.ONBOARDING_PROTOCOL_SCRIPT || path.join(__dirname, "protocol-login.mjs"));
 const WORKSPACE_ROOT = TOOL_ROOT;
