@@ -89,6 +89,36 @@ try {
     return;
   }
 
+  // Fallback regressions observe the actual proxy passed to each protocol subprocess.
+  if (args.email.startsWith("proxy-fallback-")) {
+    const controlPath = `${args.sub2apiOut}.proxy-fallback-control.json`;
+    if (await fileExists(controlPath)) {
+      const control = JSON.parse(await fs.readFile(controlPath, "utf8"));
+      const proxy = process.env.CHATGPT_PROXY_URL || "";
+      const checkpointPath = args.resumeCheckpoint || args.checkpoint;
+      await fs.appendFile(`${args.sub2apiOut}.proxy-fallback-attempts.jsonl`, JSON.stringify({
+        proxy,
+        checkpointExists: Boolean(checkpointPath && await fileExists(checkpointPath)),
+      }) + "\n");
+      const isSavedProxy = new URL(proxy).hostname === "saved-proxy.example";
+      if (control.writeCheckpoint && isSavedProxy && checkpointPath) {
+        await fs.writeFile(checkpointPath, JSON.stringify({ version: 1, stage: "phone_required", email: args.email, cookies: [] }));
+      }
+      if (control.businessFailure || (isSavedProxy ? control.failSaved !== false : control.failCurrent)) {
+        const message = control.businessFailure
+          ? "[error] HTTP 401: incorrect_password"
+          : control.signal === "connection"
+            ? "[proxy-risk-retry] PROXY_CONNECTION_RETRY: simulated TLS connection failure"
+            : "[network-retry] ProxyError: curl: (97) User was rejected by the SOCKS5 server (1 1)";
+        console.error(message);
+        process.exitCode = 1;
+        return;
+      }
+    }
+    await writeCompleted(args.sub2apiOut, args.email);
+    return;
+  }
+
   if (["proxy-risk-retry@example.com", "proxy-risk-always@example.com", "direct-risk-retry@example.com"].includes(args.email)) {
     console.log(`[proxy-session-attempt] ${crypto.randomUUID()}`);
     const attemptPath = `${args.sub2apiOut}.proxy-risk-attempt`;

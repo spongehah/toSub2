@@ -15,6 +15,7 @@ const requests = [];
 const remoteAccounts = new Map();
 const failClearOnce = new Set();
 const failPutOnce = new Set();
+let monitorAccountIds = new Set();
 let releaseApply = null;
 let blockedApplyId = null;
 let child;
@@ -51,7 +52,7 @@ const sub2api = http.createServer(async (req, res) => {
       if (email === "lookup-error@example.com") return send(res, 503, { message: "lookup unavailable" });
       const items = email ? [...remoteAccounts.values()]
         .filter((account) => account.name.includes(email))
-        .sort((a, b) => b.created_at.localeCompare(a.created_at)) : [];
+        .sort((a, b) => b.created_at.localeCompare(a.created_at)) : [...remoteAccounts.values()].filter((account) => monitorAccountIds.has(account.id) && account.status === "error");
       return send(res, 200, { data: { items, total: items.length, page: 1, page_size: 1, pages: 1 } });
     }
     const detailMatch = /^\/api\/v1\/admin\/accounts\/(\d+)$/.exec(url.pathname);
@@ -381,6 +382,7 @@ try {
   assert.equal(remoteAccounts.get(608).error_message, "original remote error");
   assert.equal(remoteAccounts.get(608).credentials.custom_credential, "preserve-credential");
   assert.deepEqual(remoteAccounts.get(608).extra, { custom_setting: "preserve-me", codex_fingerprint_mode: "full" });
+  await testProxyFallback(config);
   console.log("console sub2api relogin tests passed");
 } catch (error) {
   error.message = `${error.message}\nConsole output:\n${logs}`;
@@ -409,6 +411,7 @@ async function startConsole() {
       SUB2API_MONITOR_INTERVAL_MS: "3600000",
       SUB2API_AUTO_REPAIR_COOLDOWN_MS: "0",
       INPUT_WAIT_TIMEOUT_MS: "10000",
+      PROXY_CONNECTION_RETRY_BASE_MS: "1",
     },
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
@@ -450,8 +453,121 @@ function status(email, bearer = false) {
   return api(`/api/sub2api/relogin/status?email=${encodeURIComponent(email)}`, "GET", undefined, bearer);
 }
 
-async function createCompleted(email) {
-  const result = await api("/api/jobs", "POST", { email, password: "integration-secret-password" });
+async function testProxyFallback(config) {
+  const savedProxy = "socks5h://saved-user:saved-secret@saved-proxy.example:5000";
+  const currentProxy = "socks5h://current-user:current-secret@current-proxy.example:5000";
+  let nextAccountId = 700;
+  await api("/api/sub2api/monitor", "POST", { enabled: false, config });
+
+  async function setGlobalProxy(accountProxyUrl) {
+    const result = await api("/api/settings", "POST", { accountProxyUrl });
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+  }
+
+  async function prepare(name, control = {}, proxyUrl = savedProxy) {
+    const email = `proxy-fallback-${name}@example.com`;
+    const job = await createCompleted(email, { proxyUrl });
+    const outputPath = path.join(outputRoot, job.id, "sub2api-import-oauth.json");
+    const controlPath = `${outputPath}.proxy-fallback-control.json`;
+    const tracePath = `${outputPath}.proxy-fallback-attempts.jsonl`;
+    await fs.writeFile(controlPath, JSON.stringify(control));
+    const id = ++nextAccountId;
+    remoteAccounts.set(id, {
+      id, name: `oauth---${email}`, platform: "openai", type: "oauth",
+      created_at: new Date().toISOString(), status: "error", schedulable: false,
+      credentials: { email }, extra: {}, group_ids: [777],
+    });
+    return { email, job, id, controlPath, tracePath };
+  }
+
+  async function attempts(account) {
+    return (await fs.readFile(account.tracePath, "utf8")).trim().split("\n").filter(Boolean).map(JSON.parse);
+  }
+
+  async function relogin(account, succeeds) {
+    const result = await api("/api/sub2api/relogin", "POST", { email: account.email, sub2apiAccountId: account.id });
+    assert.equal(result.status, 202, JSON.stringify(result.body));
+    return waitForStatus(account.email, (value) => succeeds
+      ? value.operation?.updateStatus === "succeeded"
+      : value.operation?.phase === "failed");
+  }
+
+  // A fixed SOCKS5 rejection retries using B, and only the selected remote record is updated.
+  const fixed = await prepare("fixed", { writeCheckpoint: true });
+  await setGlobalProxy(currentProxy);
+  requests.length = 0;
+  await relogin(fixed, true);
+  assert.deepEqual((await attempts(fixed)).map((value) => value.proxy), [savedProxy, currentProxy]);
+  assert.equal((await attempts(fixed))[1].checkpointExists, false, "B must not reuse A login checkpoint");
+  assert.deepEqual(requests.filter((request) => request.method === "POST").map((request) => request.pathname), [
+    `/api/v1/admin/accounts/${fixed.id}/apply-oauth-credentials`,
+    `/api/v1/admin/accounts/${fixed.id}/clear-error`,
+    `/api/v1/admin/accounts/${fixed.id}/schedulable`,
+  ]);
+
+  // Successful B survives a service restart and is used with no global fallback configured.
+  await setGlobalProxy("");
+  await stopConsole();
+  await startConsole();
+  await fs.writeFile(fixed.tracePath, "");
+  await relogin(fixed, true);
+  assert.deepEqual((await attempts(fixed)).map((value) => value.proxy), [currentProxy]);
+
+  const rotatingProxy = "socks5h://saved-user-sid-initial-t-20:saved-secret@saved-proxy.example:5000";
+  const rotating = await prepare("rotating", { signal: "connection" }, rotatingProxy);
+  await setGlobalProxy(currentProxy);
+  await relogin(rotating, true);
+  assert.deepEqual((await attempts(rotating)).map((value) => value.proxy), [rotatingProxy, currentProxy]);
+
+  // A failed B has a bounded retry budget and never replaces the saved A.
+  const bothFail = await prepare("both-fail", { failCurrent: true });
+  await relogin(bothFail, false);
+  const failedProxies = (await attempts(bothFail)).map((value) => value.proxy);
+  assert.equal(failedProxies[0], savedProxy);
+  assert.ok(failedProxies.length >= 2 && failedProxies.length <= 5, JSON.stringify(failedProxies));
+  assert.ok(failedProxies.slice(1).every((proxy) => proxy === currentProxy));
+  await setGlobalProxy("");
+  await stopConsole();
+  await startConsole();
+  await fs.writeFile(bothFail.controlPath, JSON.stringify({ failSaved: false, failCurrent: true }));
+  await fs.writeFile(bothFail.tracePath, "");
+  await relogin(bothFail, true);
+  assert.deepEqual((await attempts(bothFail)).map((value) => value.proxy), [savedProxy]);
+
+  for (const [name, globalProxy] of [["missing", ""], ["same", savedProxy]]) {
+    const account = await prepare(name);
+    await setGlobalProxy(globalProxy);
+    await relogin(account, false);
+    assert.deepEqual((await attempts(account)).map((value) => value.proxy), Array(4).fill(savedProxy));
+  }
+
+  // A password/business error must not trigger a proxy fallback.
+  const business = await prepare("business", { businessFailure: true });
+  await setGlobalProxy(currentProxy);
+  await relogin(business, false);
+  assert.deepEqual((await attempts(business)).map((value) => value.proxy), [savedProxy]);
+
+  // The monitor uses the same fallback for each account in a batch.
+  const batch = await Promise.all(["batch-one", "batch-two"].map((name) => prepare(name)));
+  monitorAccountIds = new Set(batch.map((account) => account.id));
+  const enabled = await api("/api/sub2api/monitor", "POST", { enabled: true, config });
+  assert.equal(enabled.status, 200);
+  const checked = await api("/api/sub2api/monitor/check", "POST", {});
+  assert.equal(checked.status, 200, JSON.stringify(checked.body));
+  assert.equal(checked.body.result.started, 2, JSON.stringify(checked.body.result));
+  for (const account of batch) {
+    await waitFor(async () => remoteAccounts.get(account.id).status === "active");
+    await waitForStatus(account.email, (value) => value.status === "completed" && value.attempt === 2);
+    assert.deepEqual((await attempts(account)).map((value) => value.proxy), [savedProxy, currentProxy]);
+    assert.equal(remoteAccounts.get(account.id).status, "active");
+  }
+  monitorAccountIds.clear();
+  await api("/api/sub2api/monitor", "POST", { enabled: false, config });
+  await setGlobalProxy("");
+}
+
+async function createCompleted(email, options = {}) {
+  const result = await api("/api/jobs", "POST", { email, password: "integration-secret-password", ...options });
   assert.equal(result.status, 201, JSON.stringify(result.body));
   await waitForStatus(email, (value) => value.status === "completed");
   return result.body.job;

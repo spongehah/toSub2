@@ -1053,7 +1053,7 @@ function launchJob(job, options = {}) {
       CHATGPT_LOGIN_PASSWORD: job.password || "",
       CHATGPT_TOTP_SECRET: job.totpSecret || "",
       CHATGPT_NEW_PASSWORD: mode === "password_add" ? job.pendingNewPassword || "" : "",
-      CHATGPT_PROXY_URL: job.proxyUrl || "",
+      CHATGPT_PROXY_URL: (mode === "full" && job.fallbackProxyUrl) || job.proxyUrl || "",
       CHATGPT_PROXY_MAX_ATTEMPTS: String(Math.max(0, MAX_PROXY_RISK_RETRIES - (job.proxyRiskRetryCount || 0))),
       TOSUB2_TLS_PROFILE: effectiveTlsProfile(),
     },
@@ -1103,6 +1103,13 @@ async function handleChildClose(job, { code, signal, mode, runId }) {
     return;
   }
   if (code === 0 && job.resultSaved && (await fileExists(job.outputPath))) {
+    if (mode === "full" && job.fallbackProxyUrl) {
+      // 兜底代理完成授权后才覆盖账号凭据，失败时保留原代理。
+      await saveStoredLoginCredentials(job.email, { ...job, proxyUrl: job.fallbackProxyUrl });
+      job.proxyUrl = job.fallbackProxyUrl;
+      job.fallbackProxyUrl = null;
+      appendJobLog(job, "[proxy] 全局代理兜底授权成功，已更新账号代理配置。\n");
+    }
     if (mode === "full") completeAuthorizationAutomationAttempt(job);
     await syncJobSubscriptionMetadataFromOutput(job);
     job.loginCheckpointAvailable = false;
@@ -1883,12 +1890,24 @@ function consumeOutput(job, rawText) {
   touch(job);
 }
 
+function availableGlobalProxyFallback(job, mode) {
+  const proxyUrl = consoleSettings.accountProxyUrl;
+  return mode === "full" && !job.fallbackProxyUrl && job.proxyUrl && proxyUrl && proxyUrl !== job.proxyUrl
+    ? proxyUrl
+    : null;
+}
+
 async function restartAfterProxyRisk(job, options = {}) {
   if (job.proxyRiskRestarting || isTerminalStatus(job.status)) return;
   job.proxyRiskRestarting = true;
   const mode = job.runMode || job.queuedMode || "full";
   try {
-    if (!job.proxyUrl) {
+    if (availableGlobalProxyFallback(job, mode)) {
+      await restartAfterNetworkError(job);
+      return;
+    }
+    const proxyUrl = (mode === "full" && job.fallbackProxyUrl) || job.proxyUrl;
+    if (!proxyUrl) {
       if (job.directTlsFallbackAttempted) {
         finishProxyRiskRetries(job, "Cloudflare 安全校验未能完成，直连 TLS 指纹筛选已经使用过，请稍后重试");
         return;
@@ -1896,7 +1915,7 @@ async function restartAfterProxyRisk(job, options = {}) {
       job.directTlsFallbackAttempted = true;
       const fallbackProfile = await directTlsProfileProbe.resolve();
       appendJobLog(job, `[tls] Cloudflare 求解未完成，正在启用直连 TLS 指纹筛选兜底（${fallbackProfile}）。\n`);
-    } else if (!proxySupportsSessionRotation(job.proxyUrl)) {
+    } else if (!proxySupportsSessionRotation(proxyUrl)) {
       finishProxyRiskRetries(
         job,
         "当前代理没有可识别的会话编号，无法自动轮换；请更换代理配置后重试",
@@ -1998,6 +2017,17 @@ async function restartAfterNetworkError(job) {
   job.networkRetryRestarting = true;
   const mode = job.runMode || job.queuedMode || "full";
   try {
+    const fallbackProxyUrl = availableGlobalProxyFallback(job, mode);
+    if (fallbackProxyUrl) {
+      // 本次授权只切换一次；暂存运行代理，避免中途保存凭据时写入未经验证的代理。
+      job.fallbackProxyUrl = fallbackProxyUrl;
+      job.networkRetryCount = 0;
+      job.proxyRiskRetryCount = 0;
+      job.proxyConnectionFailureCount = 0;
+      job.proxySessionAttemptIds.clear();
+      job.proxyAttemptParserTail = "";
+      appendJobLog(job, "[proxy] 账号代理失败，正在切换当前全局代理兜底。\n");
+    }
     if ((job.networkRetryCount || 0) >= MAX_NETWORK_RETRIES) {
       finishNetworkRetries(job, `网络连接连续失败，已自动重试 ${MAX_NETWORK_RETRIES} 次，仍未完成登录`);
       return;
@@ -2010,6 +2040,10 @@ async function restartAfterNetworkError(job) {
     job.runId = crypto.randomUUID();
     job.child?.kill("SIGTERM");
     job.child = null;
+    if (fallbackProxyUrl) {
+      await removePrivateFile(job.checkpointPath);
+      job.loginCheckpointAvailable = false;
+    }
     job.parserTail = "";
     job.lastError = null;
     job.currentPhone = null;
@@ -4118,6 +4152,7 @@ function failJob(job, message) {
 }
 
 function beginAuthorizationAutomationAttempt(job, source) {
+  job.fallbackProxyUrl = null;
   job.authAutomationAttempt = {
     source,
     startedAt: new Date().toISOString(),
@@ -5455,7 +5490,8 @@ async function updateJobCredentials(job, credentials, options = {}) {
     || job.mailRequestBody !== normalized.mailRequestBody
     || job.password !== normalized.password
     || job.totpSecret !== normalized.totpSecret
-    || job.proxyUrl !== nextProxyUrl;
+    || job.proxyUrl !== nextProxyUrl
+    || Boolean(options.hasProxyUpdate && job.fallbackProxyUrl);
   await saveStoredLoginCredentials(job.email, { ...normalized, proxyUrl: nextProxyUrl });
   if (!changed) return;
   stopMailPolling(job);
@@ -5467,6 +5503,7 @@ async function updateJobCredentials(job, credentials, options = {}) {
   job.hasPasswordCredential = Boolean(normalized.password);
   job.hasTotpCredential = Boolean(normalized.totpSecret);
   job.proxyUrl = nextProxyUrl;
+  if (options.hasProxyUpdate) job.fallbackProxyUrl = null;
   job.mailSeenCandidateKeys.clear();
   job.mailCandidateCounts.clear();
   job.mailStatus = job.mailApiUrl ? "baseline" : "manual";
@@ -5482,8 +5519,9 @@ async function updateJobCredentials(job, credentials, options = {}) {
 }
 
 async function updateJobProxy(job, proxyUrl) {
-  if (job.proxyUrl === proxyUrl) return;
+  if (job.proxyUrl === proxyUrl && !job.fallbackProxyUrl) return;
   job.proxyUrl = proxyUrl;
+  job.fallbackProxyUrl = null;
   await saveStoredLoginCredentials(job.email, job);
   recordJobOperation(job, "proxy_update");
   appendJobLog(job, "[proxy] 账号代理配置已更新。\n");
