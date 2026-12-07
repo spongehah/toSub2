@@ -22,6 +22,30 @@ x-api-key: <访问密钥>
 
 ---
 
+## GET /api/settings 与 POST /api/settings
+
+代理池通过 `accountProxies` 读取和编辑。写入时传配置列表，省略条目的 `id` 表示新增；已存在条目带原 `id` 可修改地址，列表中移除条目表示删除。相同地址自动去重。健康状态仅由服务端检测更新，提交的健康字段会被忽略。
+
+```json
+{
+  "accountProxies": [
+    { "proxyUrl": "socks5h://user:secret@proxy.example.com:1080" }
+  ]
+}
+```
+
+返回的每项包含 `id`、`proxyUrl`、`status`（`unknown`、`available`、`unavailable`）、`checking`、`checkedAt`、`source`（`automatic` 或 `manual`）、`exitIp`、`exitLoc`、`exitColo`、`error` 和 `exitIpError`；未检测字段为 `null`。顶层 `nextCheckAt` 表示下次自动检测时间。新建和修改地址会自动检测，定期检测间隔为 30 分钟，并发上限为 5。
+
+兼容旧 `accountProxyUrl` 字段，旧写入只更新首项，不替换其他代理。旧全局单值配置在启动时迁移。删除条目不会清空账号绑定。
+
+## POST /api/proxy-pool/check
+
+请求 `{}` 手动检测全部代理，或传 `{ "ids": ["代理 ID"] }` 检测指定代理。接口等待检测完成，返回与 `GET /api/settings` 相同的快照。手动检测结果覆盖较早启动的检测结果。未知代理 ID 返回 404，格式错误返回 400。
+
+`available` 表示当前 TLS 指纹和正常过盾配置下 ChatGPT 检测通过；出口 IP 获取失败由 `exitIpError` 单独报告。原 `POST /api/proxy-check` 保留为多指纹诊断接口，不直接更新池状态。
+
+---
+
 ## POST /api/jobs/batch
 
 批量添加账号，同时会更新已存在的同邮箱任务。
@@ -47,7 +71,7 @@ x-api-key: <访问密钥>
 |---|---|---|---|
 | `text` | string | 是 | 每行一个账号，最多 500 行；重复邮箱按最后一次出现处理 |
 | `registerOnly` | boolean | 否 | `true` 时只登记账号，不立即登录；默认 `false` |
-| `proxyUrl` | string | 否 | 账号代理；支持 `http`、`https`、`socks5`、`socks5h`。留空时使用服务端已配置的账号代理，服务端也没配置则无代理 |
+| `proxyUrl` | string | 否 | 账号代理；支持 `http`、`https`、`socks5`、`socks5h`。新账号未指定或留空时随机选择池中可用代理，空池时直连；池非空但没有可用项返回 409。更新已有账号时省略此字段保留绑定，显式传入时更新绑定 |
 
 ### text 行格式
 
@@ -119,7 +143,7 @@ email@example.com----密码----2FA密钥----编码后的请求体
 - `updated`：已存在并更新凭据的任务数。
 - `jobs` 按去重后的输入行顺序返回。
 
-注意：当前实现中，`proxyUrl` 会同时写入本批所有已存在任务的代理；如果请求未传代理且服务端未配置代理，会清空这些已有任务的代理。
+注意：显式传入 `proxyUrl` 时会更新本批已有账号的代理；省略该字段时保留各账号原绑定，新账号分别随机分配可用代理。
 
 ### 失败
 

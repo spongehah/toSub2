@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import react from "@vitejs/plugin-react";
 import { createServer as createViteServer } from "vite";
 import { createCredentialStore } from "./credential-store.mjs";
+import { ProxyPool } from "./proxy-pool.mjs";
 import {
   fetchMailboxOtpCandidates,
   filterMailboxOtpCandidatesByRequestTime,
@@ -26,6 +27,7 @@ const MAX_BATCH_JOBS = 500;
 const MAX_PROXY_RISK_RETRIES = 10;
 const MAX_PROXY_CONNECTION_FAILURES = 20;
 const MAX_NETWORK_RETRIES = 3;
+const MAX_JOB_PROXIES = 5;
 const PROXY_CONNECTION_RETRY_BASE_MS = Math.max(1, Number(process.env.PROXY_CONNECTION_RETRY_BASE_MS || 1_000));
 const PROXY_CONNECTION_RETRY_MAX_MS = 15_000;
 const PAGE_SIZE = 100;
@@ -104,6 +106,15 @@ const consoleSettings = {
   smsSettings: null,
   mailRequestConfig: null,
 };
+let settingsWritePromise = Promise.resolve();
+const proxyPool = new ProxyPool({
+  normalizeUrl: normalizeProxyUrl,
+  checkProxy: checkPoolProxy,
+  persist: () => persistConsoleSettings().catch((error) => {
+    console.warn(`[warn] 代理检测结果无法保存：${sanitizeLog(error.message)}`);
+    throw error;
+  }),
+});
 let consoleApiKey = "";
 const sub2ApiRequestControllers = new Set();
 const sub2ApiRequestPromises = new Set();
@@ -321,8 +332,21 @@ async function handleApi(req, res, requestUrl) {
 
   if (req.method === "POST" && requestUrl.pathname === "/api/settings") {
     const body = await readJson(req);
-    if (Object.hasOwn(body, "accountProxyUrl")) {
-      consoleSettings.accountProxyUrl = normalizeProxyUrl(body.accountProxyUrl) || "";
+    let changedProxyIds = [];
+    if (Object.hasOwn(body, "accountProxies")) {
+      changedProxyIds = proxyPool.replace(body.accountProxies);
+      consoleSettings.accountProxyUrl = proxyPool.entries[0]?.proxyUrl || "";
+    } else if (Object.hasOwn(body, "accountProxyUrl")) {
+      // 旧客户端仅修改兼容单项，不覆盖其他代理。
+      const proxyUrl = normalizeProxyUrl(body.accountProxyUrl);
+      const entries = proxyPool.storedEntries();
+      const index = entries.findIndex((entry) => entry.proxyUrl === consoleSettings.accountProxyUrl);
+      if (index >= 0) {
+        if (proxyUrl) entries[index] = { ...entries[index], proxyUrl };
+        else entries.splice(index, 1);
+      } else if (proxyUrl) entries.push({ proxyUrl });
+      changedProxyIds = proxyPool.replace(entries);
+      consoleSettings.accountProxyUrl = proxyPool.entries[0]?.proxyUrl || "";
     }
     if (Object.hasOwn(body, "smsSettings")) {
       const smsSettings = normalizeConsoleSmsSettings(body.smsSettings);
@@ -330,6 +354,7 @@ async function handleApi(req, res, requestUrl) {
       consoleSettings.smsSettings = smsSettings;
     }
     await persistConsoleSettings();
+    if (changedProxyIds.length) void proxyPool.check(changedProxyIds, "automatic");
     sendJson(res, 200, publicConsoleSettings());
     return;
   }
@@ -359,6 +384,19 @@ async function handleApi(req, res, requestUrl) {
     return;
   }
 
+  if (req.method === "POST" && requestUrl.pathname === "/api/proxy-pool/check") {
+    const body = await readJson(req);
+    if (body.ids !== undefined && (!Array.isArray(body.ids) || body.ids.some((id) => typeof id !== "string"))) {
+      throw httpError(400, "代理 ID 列表格式不正确");
+    }
+    if (body.ids?.some((id) => !proxyPool.entries.some((entry) => entry.id === id))) {
+      throw httpError(404, "代理不存在，请刷新列表");
+    }
+    await proxyPool.check(body.ids, "manual");
+    sendJson(res, 200, publicConsoleSettings());
+    return;
+  }
+
   if (req.method === "GET" && requestUrl.pathname === "/api/tls-profile") {
     sendJson(res, 200, {
       profile: tlsProfileSetting || "",
@@ -373,7 +411,11 @@ async function handleApi(req, res, requestUrl) {
     const body = await readJson(req);
     tlsProfileSetting = normalizeTlsProfileSetting(body.profile) || null;
     syncDirectTlsProfileProbe();
+    // 指纹更改后，旧健康结果不能用于新指纹下的随机分配。
+    for (const entry of proxyPool.entries) entry.status = "unknown";
+    void proxyPool.check(undefined, "manual");
     await persistTlsProfileConfiguration();
+    await persistConsoleSettings();
     sendJson(res, 200, {
       profile: tlsProfileSetting || "",
       effective: effectiveTlsProfile(),
@@ -409,15 +451,17 @@ async function handleApi(req, res, requestUrl) {
   if (req.method === "POST" && requestUrl.pathname === "/api/jobs/batch") {
     const body = await readJson(req);
     const entries = parseBatchEntries(body.text, mailRequestConfig);
-    const proxyUrl = resolveAccountProxyUrl(body.proxyUrl);
+    const hasProxyUpdate = Object.hasOwn(body, "proxyUrl");
+    const proxyUrl = hasProxyUpdate ? normalizeProxyUrl(body.proxyUrl) : null;
+    if (!proxyUrl && entries.some((entry) => !findJobByEmail(entry.email))) resolveAccountProxyUrl(null);
     const registerOnly = body.registerOnly === true;
     const results = await Promise.all(entries.map((entry) => withEmailJobLock(entry.email, async () => {
       const existing = findJobByEmail(entry.email);
       if (existing) {
-        await updateJobCredentials(existing, entry, { proxyUrl, hasProxyUpdate: true });
+        await updateJobCredentials(existing, entry, { proxyUrl, hasProxyUpdate });
         return { job: existing, updated: true };
       }
-      return { job: await startJob(entry.email, entry, proxyUrl, { registerOnly }), updated: false };
+      return { job: await startJob(entry.email, entry, resolveAccountProxyUrl(proxyUrl), { registerOnly }), updated: false };
     })));
     sendJson(res, 201, {
       jobs: results.map((item) => publicJob(item.job)),
@@ -963,6 +1007,7 @@ function scheduleQueuedJobs() {
 
 async function prepareAndLaunchJob(job, mode, queueRunId) {
   try {
+    if (mode === "full" && job.discardLoginCheckpoint) await removePrivateFile(job.checkpointPath);
     if (["full", "totp_setup", "password_add"].includes(mode) && job.mailApiUrl) await loadMailboxBaseline(job);
     if (job.deleted || !isActive(job.status) || job.status === "queued" || job.queueRunId !== queueRunId) return;
     launchJob(job, { mode });
@@ -1042,8 +1087,7 @@ function launchJob(job, options = {}) {
         job.outputPath,
         "--checkpoint",
         job.checkpointPath,
-        "--resume-checkpoint",
-        job.checkpointPath,
+        ...(!job.discardLoginCheckpoint ? ["--resume-checkpoint", job.checkpointPath] : []),
         "--verbose",
       ];
   const child = spawn(process.execPath, args, {
@@ -1108,8 +1152,10 @@ async function handleChildClose(job, { code, signal, mode, runId }) {
       await saveStoredLoginCredentials(job.email, { ...job, proxyUrl: job.fallbackProxyUrl });
       job.proxyUrl = job.fallbackProxyUrl;
       job.fallbackProxyUrl = null;
-      appendJobLog(job, "[proxy] 全局代理兜底授权成功，已更新账号代理配置。\n");
+      appendJobLog(job, "[proxy] 备用代理授权成功，已更新账号代理配置。\n");
     }
+    job.attemptedProxyUrls = null;
+    job.discardLoginCheckpoint = false;
     if (mode === "full") completeAuthorizationAutomationAttempt(job);
     await syncJobSubscriptionMetadataFromOutput(job);
     job.loginCheckpointAvailable = false;
@@ -1161,8 +1207,8 @@ async function retryJob(job, options = {}) {
     job.proxyUrl = resolveAccountProxyUrl(options.proxyUrl);
     const persisted = await saveStoredLoginCredentials(job.email, job);
   }
-  const resumingCheckpoint = job.status === "resume_available"
-    || (retryingSecurityCheck && await fileExists(job.checkpointPath));
+  const resumingCheckpoint = !job.discardLoginCheckpoint && (job.status === "resume_available"
+    || (retryingSecurityCheck && await fileExists(job.checkpointPath)));
   stopMailPolling(job);
   if (resumingCheckpoint) stopSmsPolling(job);
   else releaseSmsNumber(job, "idle");
@@ -1314,7 +1360,7 @@ async function reloadMissingJobCredentials(job) {
   const stored = await loadStoredLoginCredentials(job.email);
   job.password ||= stored.password;
   job.totpSecret ||= stored.totpSecret;
-  job.proxyUrl ||= stored.proxyUrl || consoleSettings.accountProxyUrl || null;
+  job.proxyUrl ||= stored.proxyUrl || resolveAccountProxyUrl(null);
   if (job.password) job.hasPasswordCredential = true;
   if (job.totpSecret) job.hasTotpCredential = true;
   if (stored.password || stored.totpSecret || stored.proxyUrl) {
@@ -1667,7 +1713,10 @@ function consumeOutput(job, rawText) {
   if (scan.includes("[checkpoint] Saved verified email login state.")
     || scan.includes("[checkpoint] Updated verified login state after adding the password.")
     || scan.includes("[checkpoint] Updated verified login state after setting 2FA.")) {
-    job.loginCheckpointAvailable = true;
+    if (isActive(job.status)) {
+      job.discardLoginCheckpoint = false;
+      job.loginCheckpointAvailable = true;
+    }
   }
 
   if (scan.includes("[proxy-risk-retry]")) {
@@ -1890,11 +1939,27 @@ function consumeOutput(job, rawText) {
   touch(job);
 }
 
-function availableGlobalProxyFallback(job, mode) {
-  const proxyUrl = consoleSettings.accountProxyUrl;
-  return mode === "full" && !job.fallbackProxyUrl && job.proxyUrl && proxyUrl && proxyUrl !== job.proxyUrl
-    ? proxyUrl
-    : null;
+async function selectNextJobProxy(job, mode) {
+  if (mode !== "full") return false;
+  job.attemptedProxyUrls ||= new Set([job.proxyUrl || ""]);
+  const candidates = proxyPool.availableUrls().filter((url) => !job.attemptedProxyUrls.has(url));
+  if (job.attemptedProxyUrls.size >= MAX_JOB_PROXIES || !candidates.length) {
+    appendJobLog(job, job.attemptedProxyUrls.size >= MAX_JOB_PROXIES
+      ? `[proxy] 本轮已使用 ${MAX_JOB_PROXIES} 个代理，停止切换。\n`
+      : "[proxy] 没有其他未尝试的可用代理，停止切换。\n");
+    return false;
+  }
+  const proxyUrl = candidates[crypto.randomInt(candidates.length)];
+  // 候选只在本轮使用，授权成功前不改变账号已保存的绑定。
+  job.fallbackProxyUrl = proxyUrl;
+  job.attemptedProxyUrls.add(proxyUrl);
+  job.networkRetryCount = 0;
+  job.proxyRiskRetryCount = 0;
+  job.proxyConnectionFailureCount = 0;
+  job.proxySessionAttemptIds.clear();
+  job.proxyAttemptParserTail = "";
+  appendJobLog(job, `[proxy] 当前代理网络重试已结束，随机切换代理 ${job.attemptedProxyUrls.size}/${MAX_JOB_PROXIES}（${new URL(proxyUrl).host}）。\n`);
+  return true;
 }
 
 async function restartAfterProxyRisk(job, options = {}) {
@@ -1902,10 +1967,6 @@ async function restartAfterProxyRisk(job, options = {}) {
   job.proxyRiskRestarting = true;
   const mode = job.runMode || job.queuedMode || "full";
   try {
-    if (availableGlobalProxyFallback(job, mode)) {
-      await restartAfterNetworkError(job);
-      return;
-    }
     const proxyUrl = (mode === "full" && job.fallbackProxyUrl) || job.proxyUrl;
     if (!proxyUrl) {
       if (job.directTlsFallbackAttempted) {
@@ -1916,6 +1977,10 @@ async function restartAfterProxyRisk(job, options = {}) {
       const fallbackProfile = await directTlsProfileProbe.resolve();
       appendJobLog(job, `[tls] Cloudflare 求解未完成，正在启用直连 TLS 指纹筛选兜底（${fallbackProfile}）。\n`);
     } else if (!proxySupportsSessionRotation(proxyUrl)) {
+      if (options.connectionFailure) {
+        await restartAfterNetworkError(job, { proxyExhaustedMessage: "当前代理没有可识别的会话编号，无法自动轮换；请更换代理配置后重试" });
+        return;
+      }
       finishProxyRiskRetries(
         job,
         "当前代理没有可识别的会话编号，无法自动轮换；请更换代理配置后重试",
@@ -1923,16 +1988,17 @@ async function restartAfterProxyRisk(job, options = {}) {
       return;
     }
     if ((job.proxyRiskRetryCount || 0) >= MAX_PROXY_RISK_RETRIES) {
+      if (options.connectionFailure) {
+        await restartAfterNetworkError(job, { proxyExhaustedMessage: `代理会话已自动更换 ${MAX_PROXY_RISK_RETRIES} 次，仍然无法连接` });
+        return;
+      }
       finishProxyRiskRetries(job, `代理会话已自动更换 ${MAX_PROXY_RISK_RETRIES} 次，仍然触发安全校验`);
       return;
     }
     if (options.connectionFailure) {
       job.proxyConnectionFailureCount = (job.proxyConnectionFailureCount || 0) + 1;
       if (job.proxyConnectionFailureCount >= MAX_PROXY_CONNECTION_FAILURES) {
-        finishProxyRiskRetries(
-          job,
-          `代理连接连续失败 ${MAX_PROXY_CONNECTION_FAILURES} 次，已停止自动重试`,
-        );
+        await restartAfterNetworkError(job, { proxyExhaustedMessage: `代理连接连续失败 ${MAX_PROXY_CONNECTION_FAILURES} 次，已停止自动重试` });
         return;
       }
     }
@@ -1985,6 +2051,7 @@ async function restartAfterProxyRisk(job, options = {}) {
 
 function finishProxyRiskRetries(job, message) {
   job.proxyRiskRestarting = false;
+  clearJobProxyRotation(job);
   if (job.runMode === "totp_setup" || job.queuedMode === "totp_setup") {
     restoreTotpSetupFailure(job, message);
     return;
@@ -2012,47 +2079,45 @@ function finishProxyRiskRetries(job, message) {
   scheduleQueuedJobs();
 }
 
-async function restartAfterNetworkError(job) {
+async function restartAfterNetworkError(job, options = {}) {
   if (job.networkRetryRestarting || isTerminalStatus(job.status)) return;
   job.networkRetryRestarting = true;
   const mode = job.runMode || job.queuedMode || "full";
   try {
-    const fallbackProxyUrl = availableGlobalProxyFallback(job, mode);
-    if (fallbackProxyUrl) {
-      // 本次授权只切换一次；暂存运行代理，避免中途保存凭据时写入未经验证的代理。
-      job.fallbackProxyUrl = fallbackProxyUrl;
-      job.networkRetryCount = 0;
-      job.proxyRiskRetryCount = 0;
-      job.proxyConnectionFailureCount = 0;
-      job.proxySessionAttemptIds.clear();
-      job.proxyAttemptParserTail = "";
-      appendJobLog(job, "[proxy] 账号代理失败，正在切换当前全局代理兜底。\n");
+    let switched = false;
+    if (options.proxyExhaustedMessage || (job.networkRetryCount || 0) >= MAX_NETWORK_RETRIES) {
+      switched = await selectNextJobProxy(job, mode);
+      if (!switched) {
+        if (options.proxyExhaustedMessage) finishProxyRiskRetries(job, options.proxyExhaustedMessage);
+        else finishNetworkRetries(job, `网络连接连续失败，已自动重试 ${MAX_NETWORK_RETRIES} 次，仍未完成登录`);
+        return;
+      }
     }
-    if ((job.networkRetryCount || 0) >= MAX_NETWORK_RETRIES) {
-      finishNetworkRetries(job, `网络连接连续失败，已自动重试 ${MAX_NETWORK_RETRIES} 次，仍未完成登录`);
-      return;
-    }
-    job.networkRetryCount = (job.networkRetryCount || 0) + 1;
+    if (!switched) job.networkRetryCount = (job.networkRetryCount || 0) + 1;
     stopMailPolling(job);
     stopSmsPolling(job);
     releaseSmsNumber(job, "idle");
     job.queueRunId = null;
     job.runId = crypto.randomUUID();
+    const restartRunId = job.runId;
     job.child?.kill("SIGTERM");
     job.child = null;
-    if (fallbackProxyUrl) {
+    if (switched) {
       await removePrivateFile(job.checkpointPath);
       job.loginCheckpointAvailable = false;
     }
+    if (job.runId !== restartRunId || isTerminalStatus(job.status)) return;
     job.parserTail = "";
     job.lastError = null;
     job.currentPhone = null;
     job.phoneError = null;
     job.securityCheckRequired = false;
     job.restartRequired = false;
-    appendJobLog(job, `[network] 网络连接错误，正在自动重试登录流程（${job.networkRetryCount}/${MAX_NETWORK_RETRIES}）。\n`);
+    if (!switched) appendJobLog(job, `[network] 网络连接错误，正在自动重试登录流程（${job.networkRetryCount}/${MAX_NETWORK_RETRIES}）。\n`);
     job.status = "starting";
-    job.prompt = `网络连接错误，正在自动重试（${job.networkRetryCount}/${MAX_NETWORK_RETRIES}）`;
+    job.prompt = switched
+      ? `正在使用第 ${job.attemptedProxyUrls.size}/${MAX_JOB_PROXIES} 个代理重新登录`
+      : `网络连接错误，正在自动重试（${job.networkRetryCount}/${MAX_NETWORK_RETRIES}）`;
     await saveJobMetadata(job);
     enqueueJob(job, mode, job.prompt);
   } finally {
@@ -2062,6 +2127,7 @@ async function restartAfterNetworkError(job) {
 
 function finishNetworkRetries(job, message) {
   job.networkRetryRestarting = false;
+  clearJobProxyRotation(job);
   if (job.runMode === "totp_setup" || job.queuedMode === "totp_setup") {
     restoreTotpSetupFailure(job, message);
     scheduleQueuedJobs();
@@ -2095,6 +2161,7 @@ function requireReauthorization(job, message) {
   stopMailPolling(job);
   releaseSmsNumber(job, "idle");
   job.status = "reauth_required";
+  clearJobProxyRotation(job);
   job.prompt = "登录状态已失效，需要重新授权";
   job.lastError = message;
   job.phoneError = null;
@@ -2146,6 +2213,10 @@ function failAccountProfileRequired(job) {
 function markResumeAvailable(job, reason = "登录流程中断") {
   stopMailPolling(job);
   stopSmsPolling(job);
+  if (job.fallbackProxyUrl || job.discardLoginCheckpoint) {
+    failJob(job, `${reason}，备用代理的登录检查点不可用于原绑定，请重新登录`);
+    return;
+  }
   job.status = "resume_available";
   job.prompt = "邮箱登录检查点仍然有效，可以继续手机号绑定";
   job.lastError = `${reason}，继续时会优先恢复已保存状态；状态失效才重新获取邮箱验证码`;
@@ -2574,6 +2645,7 @@ async function cancelJob(job) {
   stopMailPolling(job);
   releaseSmsNumber(job, "idle");
   job.status = "canceled";
+  clearJobProxyRotation(job);
   job.prompt = "流程已取消";
   job.child?.kill("SIGTERM");
   job.child = null;
@@ -3024,11 +3096,17 @@ async function loadConsoleSettings() {
   try {
     const saved = JSON.parse(await fsPromises.readFile(CONSOLE_SETTINGS_PATH, "utf8"));
     consoleSettings.accountProxyUrl = normalizeProxyUrl(saved.accountProxyUrl) || "";
+    const migrating = !Array.isArray(saved.accountProxies);
+    proxyPool.replace(migrating
+      ? (consoleSettings.accountProxyUrl ? [{ proxyUrl: consoleSettings.accountProxyUrl }] : [])
+      : saved.accountProxies, { restore: true });
+    consoleSettings.accountProxyUrl = proxyPool.entries[0]?.proxyUrl || "";
     consoleSettings.smsSettings = normalizeConsoleSmsSettings(saved.smsSettings ?? null);
     consoleSettings.mailRequestConfig = saved.mailRequestConfig
       ? normalizeMailRequestConfig(saved.mailRequestConfig)
       : null;
     if (consoleSettings.mailRequestConfig) mailRequestConfig = consoleSettings.mailRequestConfig;
+    if (migrating) await persistConsoleSettings();
   } catch (error) {
     if (error?.code !== "ENOENT") {
       console.warn(`[warn] 控制台配置无法读取：${String(error?.message || error).slice(0, 180)}`);
@@ -3038,20 +3116,32 @@ async function loadConsoleSettings() {
 
 async function persistConsoleSettings() {
   const payload = {
-    version: 1,
+    version: 2,
     accountProxyUrl: consoleSettings.accountProxyUrl || "",
+    accountProxies: proxyPool.storedEntries(),
     smsSettings: consoleSettings.smsSettings || null,
     mailRequestConfig: consoleSettings.mailRequestConfig || null,
     updatedAt: new Date().toISOString(),
   };
-  const tempPath = `${CONSOLE_SETTINGS_PATH}.${process.pid}.${crypto.randomUUID()}.tmp`;
-  await fsPromises.writeFile(tempPath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
-  await fsPromises.rename(tempPath, CONSOLE_SETTINGS_PATH);
+  // 按状态变更顺序写入，避免并发检测与设置保存将旧快照写回磁盘。
+  const write = settingsWritePromise.catch(() => {}).then(async () => {
+    const tempPath = `${CONSOLE_SETTINGS_PATH}.${process.pid}.${crypto.randomUUID()}.tmp`;
+    try {
+      await fsPromises.writeFile(tempPath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
+      await fsPromises.rename(tempPath, CONSOLE_SETTINGS_PATH);
+    } finally {
+      await fsPromises.rm(tempPath, { force: true });
+    }
+  });
+  settingsWritePromise = write;
+  await write;
 }
 
 function publicConsoleSettings() {
   return {
     accountProxyUrl: consoleSettings.accountProxyUrl || "",
+    accountProxies: proxyPool.snapshot(),
+    nextCheckAt: proxyPool.nextCheckAt,
     smsSettings: consoleSettings.smsSettings || null,
     mailRequestConfig: consoleSettings.mailRequestConfig || null,
   };
@@ -3071,7 +3161,12 @@ function normalizeConsoleSmsSettings(value) {
 }
 
 function resolveAccountProxyUrl(value) {
-  return normalizeProxyUrl(value) || consoleSettings.accountProxyUrl || null;
+  const explicit = normalizeProxyUrl(value);
+  if (explicit) return explicit;
+  const available = proxyPool.availableUrls();
+  if (available.length) return available[crypto.randomInt(available.length)];
+  if (proxyPool.entries.length) throw httpError(409, "代理池没有可用代理，请先检测代理出口");
+  return null;
 }
 
 async function loadSub2ApiMonitorConfiguration() {
@@ -4143,6 +4238,7 @@ function failJob(job, message) {
   stopMailPolling(job);
   releaseSmsNumber(job, "idle");
   job.status = "failed";
+  clearJobProxyRotation(job);
   job.prompt = "流程失败";
   job.lastError = message;
   if (isPermanentAccountFailure(message)) markAutoRepairBlocked(job, message);
@@ -4151,8 +4247,19 @@ function failJob(job, message) {
   void saveJobMetadata(job).catch(() => {});
 }
 
-function beginAuthorizationAutomationAttempt(job, source) {
+function clearJobProxyRotation(job) {
+  if (job.fallbackProxyUrl) {
+    // 失败候选的 Cookie 不可在原绑定代理上恢复；保留标记直至新流程生成检查点。
+    job.discardLoginCheckpoint = true;
+    job.loginCheckpointAvailable = false;
+  }
   job.fallbackProxyUrl = null;
+  job.attemptedProxyUrls = null;
+}
+
+function beginAuthorizationAutomationAttempt(job, source) {
+  clearJobProxyRotation(job);
+  job.attemptedProxyUrls = new Set([job.proxyUrl || ""]);
   job.authAutomationAttempt = {
     source,
     startedAt: new Date().toISOString(),
@@ -4559,7 +4666,7 @@ async function syncCompletedOutputs(force = false) {
           pendingNewPassword: null,
           totpSetupResumesAuthorization: false,
           passwordAddResumesAuthorization: false,
-          loginCheckpointAvailable: true,
+          loginCheckpointAvailable: !metadata.discard_login_checkpoint,
           securityCheckRequired: Boolean(metadata.security_check_required),
           ...restoredSmsState(metadata),
         });
@@ -4655,7 +4762,7 @@ async function syncCompletedOutputs(force = false) {
           pendingNewPassword: null,
           totpSetupResumesAuthorization: false,
           passwordAddResumesAuthorization: false,
-          loginCheckpointAvailable: Boolean(metadata.login_checkpoint_available),
+          loginCheckpointAvailable: Boolean(metadata.login_checkpoint_available) && !metadata.discard_login_checkpoint,
           securityCheckRequired: Boolean(metadata.security_check_required),
           ...newSmsState(),
         });
@@ -4937,6 +5044,44 @@ async function runProxyCheck(proxyUrl, { solver = false } = {}) {
   return results;
 }
 
+async function checkPoolProxy(proxyUrl, signal) {
+  const chatgptBase = String(process.env.CHATGPT_BASE || "https://chatgpt.com").replace(/\/$/, "");
+  const transport = new TlsFingerprintTransport({ enabled: true, profile: effectiveTlsProfile(), cloudflareSolver: true });
+  const abort = () => { void transport.close(); };
+  signal.addEventListener("abort", abort, { once: true });
+  try {
+    if (signal.aborted) throw new Error("检测已取消");
+    let ok = false;
+    let error = null;
+    try {
+      await transport.prepareProxy(proxyUrl, `${chatgptBase}/`);
+      ok = true;
+    } catch (cause) {
+      error = redactProxyCheckError(cause?.message || cause, proxyUrl);
+    }
+    const exit = !signal.aborted && transport.hasConfiguredProxy()
+      ? await fetchProxyExitInfo(transport, chatgptBase)
+      : { error: "代理未成功配置" };
+    return {
+      ok, error, exitIp: exit.ip, exitLoc: exit.loc, exitColo: exit.colo,
+      exitIpError: exit.error ? redactProxyCheckError(exit.error, proxyUrl) : null,
+    };
+  } finally {
+    signal.removeEventListener("abort", abort);
+    await transport.close();
+  }
+}
+
+function redactProxyCheckError(value, proxyUrl) {
+  const parsed = new URL(proxyUrl);
+  let message = String(value).replaceAll(proxyUrl, `${parsed.protocol}//${parsed.host}`);
+  for (const secret of [parsed.username, parsed.password]) {
+    if (!secret) continue;
+    message = message.replaceAll(secret, "<redacted>").replaceAll(decodeURIComponent(secret), "<redacted>");
+  }
+  return sanitizeLog(message).replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, "$1<redacted>@").slice(0, 300);
+}
+
 function normalizeLoginCredentials(value = {}) {
   const password = typeof value.password === "string" ? value.password : "";
   const mailRequestBody = typeof value.mailRequestBody === "string" ? value.mailRequestBody : "";
@@ -4984,6 +5129,7 @@ function restoredProxyRiskState(metadata = {}) {
   const connectionFailures = Number(metadata.proxy_connection_failure_count || 0);
   const networkRetries = Number(metadata.network_retry_count || 0);
   return {
+    discardLoginCheckpoint: Boolean(metadata.discard_login_checkpoint),
     proxyRiskRetryCount: Number.isInteger(count) && count >= 0 ? Math.min(count, MAX_PROXY_RISK_RETRIES) : 0,
     proxyConnectionFailureCount: Number.isInteger(connectionFailures) && connectionFailures >= 0
       ? Math.min(connectionFailures, MAX_PROXY_CONNECTION_FAILURES)
@@ -5587,6 +5733,7 @@ async function saveJobMetadata(job) {
         password_add_error: job.passwordAddError || null,
         password_added_at: job.passwordAddedAt || null,
         login_checkpoint_available: Boolean(job.loginCheckpointAvailable),
+        discard_login_checkpoint: Boolean(job.discardLoginCheckpoint || job.fallbackProxyUrl),
         proxy_risk_retry_count: Number(job.proxyRiskRetryCount || 0),
         proxy_connection_failure_count: Number(job.proxyConnectionFailureCount || 0),
         network_retry_count: Number(job.networkRetryCount || 0),
@@ -5959,6 +6106,8 @@ function httpError(status, message) {
   return error;
 }
 
+proxyPool.start();
+
 process.on("SIGINT", () => void shutdown().catch(reportShutdownFailure));
 process.on("SIGTERM", () => void shutdown().catch(reportShutdownFailure));
 
@@ -5967,6 +6116,7 @@ async function shutdown() {
   shutdownPromise = (async () => {
     shuttingDown = true;
     queueSchedulingPaused = true;
+    await proxyPool.stop();
     if (sub2ApiMonitorTimer) {
       clearInterval(sub2ApiMonitorTimer);
       sub2ApiMonitorTimer = null;
@@ -5985,6 +6135,7 @@ async function shutdown() {
     await Promise.allSettled(activeJobs.map((job) => cancelJob(job)));
     await Promise.allSettled([
       ...childWaits,
+      settingsWritePromise,
       ...[...jobs.values()].map((job) => job.metadataWritePromise).filter(Boolean),
     ]);
     await vite.close();

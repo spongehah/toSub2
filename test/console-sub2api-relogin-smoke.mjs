@@ -89,6 +89,9 @@ const sub2api = http.createServer(async (req, res) => {
 await new Promise((resolve) => sub2api.listen(0, "127.0.0.1", resolve));
 const sub2apiUrl = `http://127.0.0.1:${sub2api.address().port}`;
 const protocolPath = path.join(outputRoot, "mock-relogin-protocol.mjs");
+const proxyCheckControlPath = path.join(outputRoot, "proxy-check-control.json");
+const proxyCheckTracePath = path.join(outputRoot, "proxy-check-trace.jsonl");
+await fs.writeFile(proxyCheckControlPath, "{}");
 
 // Blockers exercise the real queue; all authorization results use the shared protocol fixture.
 await fs.writeFile(protocolPath, `
@@ -382,6 +385,7 @@ try {
   assert.equal(remoteAccounts.get(608).error_message, "original remote error");
   assert.equal(remoteAccounts.get(608).credentials.custom_credential, "preserve-credential");
   assert.deepEqual(remoteAccounts.get(608).extra, { custom_setting: "preserve-me", codex_fingerprint_mode: "full" });
+  await testProxyPool();
   await testProxyFallback(config);
   console.log("console sub2api relogin tests passed");
 } catch (error) {
@@ -397,6 +401,7 @@ try {
 
 async function startConsole() {
   child = spawn(process.execPath, [
+    "--import", path.join(projectRoot, "test", "mock-proxy-pool-preload.mjs"),
     path.join(projectRoot, "src", "console-server.mjs"),
     "--host", "127.0.0.1", "--port", String(port),
     "--console-password", "integration-console-password",
@@ -412,6 +417,8 @@ async function startConsole() {
       SUB2API_AUTO_REPAIR_COOLDOWN_MS: "0",
       INPUT_WAIT_TIMEOUT_MS: "10000",
       PROXY_CONNECTION_RETRY_BASE_MS: "1",
+      TOSUB2_PROXY_TEST_CONTROL: proxyCheckControlPath,
+      TOSUB2_PROXY_TEST_TRACE: proxyCheckTracePath,
     },
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
@@ -453,6 +460,87 @@ function status(email, bearer = false) {
   return api(`/api/sub2api/relogin/status?email=${encodeURIComponent(email)}`, "GET", undefined, bearer);
 }
 
+async function testProxyPool() {
+  const healthy = "socks5h://pool-user:pool-secret@pool-good.example:5000";
+  const other = "http://pool-other.example:8080/";
+  const unhealthy = "socks5h://pool-bad.example:5000";
+  await fs.writeFile(proxyCheckControlPath, JSON.stringify({ "pool-good.example": { delayMs: 100 }, "pool-other.example": { delayMs: 100 }, "pool-bad.example": { fail: true } }));
+  const invalid = await api("/api/settings", "POST", { accountProxies: [{ proxyUrl: "not-a-url" }] });
+  assert.equal(invalid.status, 400);
+  const saved = await api("/api/settings", "POST", { accountProxies: [{ proxyUrl: healthy }, { proxyUrl: other }, { proxyUrl: unhealthy, status: "available" }] });
+  assert.equal(saved.status, 200, JSON.stringify(saved.body));
+  assert.equal(saved.body.accountProxies.length, 3);
+  assert.equal(new Set(saved.body.accountProxies.map((item) => item.id)).size, 3);
+  await waitFor(async () => (await api("/api/settings")).body.accountProxies.every((item) => item.checkedAt && !item.checking));
+  const checked = (await api("/api/settings")).body.accountProxies;
+  assert.deepEqual(checked.map((item) => item.status), ["available", "available", "unavailable"]);
+  assert.equal(checked[0].exitIp, "203.0.113.25");
+  assert.equal(checked[0].exitLoc, "SG");
+  assert.equal(checked[0].exitColo, "SIN");
+  assert.ok(checked[2].error);
+  const trace = (await fs.readFile(proxyCheckTracePath, "utf8")).trim().split("\n").map(JSON.parse);
+  assert.ok(trace.every((item) => item.profile === "chrome142" && item.solver === true), "pool checks must use the active TLS profile and Cloudflare solver");
+  let running = 0;
+  let concurrent = 0;
+  for (const event of trace) {
+    running += event.event === "start" ? 1 : -1;
+    concurrent = Math.max(concurrent, running);
+  }
+  assert.ok(concurrent >= 2, "new proxy entries must be checked concurrently");
+
+  // Default assignment draws from available entries, while an existing binding survives defaults.
+  const allocated = await api("/api/jobs", "POST", { email: "proxy-fallback-allocated@example.com", password: "integration-secret-password", registerOnly: true });
+  assert.equal(allocated.status, 201, JSON.stringify(allocated.body));
+  const allocatedOutput = path.join(outputRoot, allocated.body.job.id, "sub2api-import-oauth.json");
+  await fs.writeFile(`${allocatedOutput}.proxy-fallback-control.json`, JSON.stringify({ failSaved: false }));
+  const started = await api(`/api/jobs/${allocated.body.job.id}/relogin`, "POST", {});
+  assert.equal(started.status, 200, JSON.stringify(started.body));
+  await waitForStatus("proxy-fallback-allocated@example.com", (value) => value.status === "completed");
+  const allocatedAttempts = (await fs.readFile(`${allocatedOutput}.proxy-fallback-attempts.jsonl`, "utf8")).trim().split("\n").map(JSON.parse);
+  assert.equal(allocatedAttempts.length, 1);
+  assert.ok([healthy, other].includes(allocatedAttempts[0].proxy), "an unavailable pool entry must never be assigned");
+
+  // Manual detection updates the selected entry without trusting client-supplied status.
+  await fs.writeFile(proxyCheckControlPath, "{}");
+  const manual = await api("/api/proxy-pool/check", "POST", { ids: [checked[2].id] });
+  assert.equal(manual.status, 200, JSON.stringify(manual.body));
+  assert.equal(manual.body.accountProxies[2].status, "available");
+  assert.equal(manual.body.accountProxies[2].source, "manual");
+  assert.equal(manual.body.accountProxies[0].checkedAt, checked[0].checkedAt);
+
+  const persistedIds = checked.map((item) => item.id);
+  await stopConsole();
+  await startConsole();
+  const restored = (await api("/api/settings")).body.accountProxies;
+  assert.deepEqual(restored.map((item) => item.id), persistedIds);
+  assert.deepEqual(restored.map((item) => item.proxyUrl), [healthy, other, unhealthy]);
+  await waitFor(async () => (await api("/api/settings")).body.accountProxies.every((item) => item.checkedAt && !item.checking));
+
+  await fs.writeFile(proxyCheckControlPath, JSON.stringify({ "pool-bad.example": { fail: true } }));
+  const onlyBad = await api("/api/settings", "POST", { accountProxies: [{ proxyUrl: unhealthy }] });
+  assert.equal(onlyBad.status, 200);
+  await api("/api/proxy-pool/check", "POST", {});
+  await waitFor(async () => (await api("/api/settings")).body.accountProxies.every((item) => item.status === "unavailable" && !item.checking));
+  const noAvailable = await api("/api/jobs", "POST", { email: "pool-unavailable@example.com" });
+  assert.equal(noAvailable.status, 409, JSON.stringify(noAvailable.body));
+  await api("/api/settings", "POST", { accountProxies: [] });
+  await fs.writeFile(proxyCheckControlPath, "{}");
+
+  // Upgrade a saved single-proxy installation without losing its configured address.
+  await stopConsole();
+  const settingsPath = path.join(outputRoot, "console-settings.json");
+  const legacySettings = JSON.parse(await fs.readFile(settingsPath, "utf8"));
+  delete legacySettings.accountProxies;
+  legacySettings.accountProxyUrl = healthy;
+  await fs.writeFile(settingsPath, JSON.stringify(legacySettings));
+  await startConsole();
+  const migrated = (await api("/api/settings")).body.accountProxies;
+  assert.equal(migrated.length, 1);
+  assert.equal(migrated[0].proxyUrl, healthy);
+  await waitFor(async () => (await api("/api/settings")).body.accountProxies[0].status === "available");
+  await api("/api/settings", "POST", { accountProxies: [] });
+}
+
 async function testProxyFallback(config) {
   const savedProxy = "socks5h://saved-user:saved-secret@saved-proxy.example:5000";
   const currentProxy = "socks5h://current-user:current-secret@current-proxy.example:5000";
@@ -460,8 +548,9 @@ async function testProxyFallback(config) {
   await api("/api/sub2api/monitor", "POST", { enabled: false, config });
 
   async function setGlobalProxy(accountProxyUrl) {
-    const result = await api("/api/settings", "POST", { accountProxyUrl });
+    const result = await api("/api/settings", "POST", { accountProxies: accountProxyUrl ? [{ proxyUrl: accountProxyUrl }] : [] });
     assert.equal(result.status, 200, JSON.stringify(result.body));
+    if (accountProxyUrl) await waitFor(async () => (await api("/api/settings")).body.accountProxies.every((item) => item.status === "available" && !item.checking));
   }
 
   async function prepare(name, control = {}, proxyUrl = savedProxy) {
@@ -497,8 +586,8 @@ async function testProxyFallback(config) {
   await setGlobalProxy(currentProxy);
   requests.length = 0;
   await relogin(fixed, true);
-  assert.deepEqual((await attempts(fixed)).map((value) => value.proxy), [savedProxy, currentProxy]);
-  assert.equal((await attempts(fixed))[1].checkpointExists, false, "B must not reuse A login checkpoint");
+  assert.deepEqual((await attempts(fixed)).map((value) => value.proxy), [...Array(4).fill(savedProxy), currentProxy]);
+  assert.equal((await attempts(fixed)).at(-1).checkpointExists, false, "B must not reuse A login checkpoint");
   assert.deepEqual(requests.filter((request) => request.method === "POST").map((request) => request.pathname), [
     `/api/v1/admin/accounts/${fixed.id}/apply-oauth-credentials`,
     `/api/v1/admin/accounts/${fixed.id}/clear-error`,
@@ -517,15 +606,25 @@ async function testProxyFallback(config) {
   const rotating = await prepare("rotating", { signal: "connection" }, rotatingProxy);
   await setGlobalProxy(currentProxy);
   await relogin(rotating, true);
-  assert.deepEqual((await attempts(rotating)).map((value) => value.proxy), [rotatingProxy, currentProxy]);
+  assert.deepEqual((await attempts(rotating)).map((value) => value.proxy), [...Array(20).fill(rotatingProxy), currentProxy]);
+
+  // Retryable network failures exhaust the existing three-retry budget before changing IP.
+  const retryNetwork = await prepare("network-budget", { signal: "network", writeCheckpoint: true });
+  await relogin(retryNetwork, true);
+  const retried = await attempts(retryNetwork);
+  assert.deepEqual(retried.map((value) => value.proxy), [...Array(4).fill(savedProxy), currentProxy]);
+  assert.equal(retried.at(-1).checkpointExists, false, "changing IP must discard the old IP login checkpoint");
+
+  // A pure security challenge retains its own session budget without switching pool entries.
+  const riskOnly = await prepare("risk-only", { signal: "risk" }, rotatingProxy);
+  await relogin(riskOnly, false);
+  assert.deepEqual((await attempts(riskOnly)).map((value) => value.proxy), Array(10).fill(rotatingProxy));
 
   // A failed B has a bounded retry budget and never replaces the saved A.
   const bothFail = await prepare("both-fail", { failCurrent: true });
   await relogin(bothFail, false);
   const failedProxies = (await attempts(bothFail)).map((value) => value.proxy);
-  assert.equal(failedProxies[0], savedProxy);
-  assert.ok(failedProxies.length >= 2 && failedProxies.length <= 5, JSON.stringify(failedProxies));
-  assert.ok(failedProxies.slice(1).every((proxy) => proxy === currentProxy));
+  assert.deepEqual(failedProxies, [...Array(4).fill(savedProxy), ...Array(4).fill(currentProxy)]);
   await setGlobalProxy("");
   await stopConsole();
   await startConsole();
@@ -534,8 +633,47 @@ async function testProxyFallback(config) {
   await relogin(bothFail, true);
   assert.deepEqual((await attempts(bothFail)).map((value) => value.proxy), [savedProxy]);
 
+  // Failed or canceled candidates must not lend their cookies to the original binding after restart.
+  for (const cancelCandidate of [false, true]) {
+    await setGlobalProxy(currentProxy);
+    const email = `proxy-fallback-checkpoint-${cancelCandidate ? "canceled" : "failed"}@example.com`;
+    const registered = await api("/api/jobs", "POST", { email, password: "integration-secret-password", proxyUrl: savedProxy, registerOnly: true });
+    assert.equal(registered.status, 201, JSON.stringify(registered.body));
+    const job = registered.body.job;
+    const outputPath = path.join(outputRoot, job.id, "sub2api-import-oauth.json");
+    const controlPath = `${outputPath}.proxy-fallback-control.json`;
+    const tracePath = `${outputPath}.proxy-fallback-attempts.jsonl`;
+    const checkpointPath = path.join(outputRoot, job.id, "login-checkpoint.json");
+    await fs.writeFile(controlPath, JSON.stringify({ signal: "network", failCurrent: true, writeCandidateCheckpoint: true, holdCandidate: cancelCandidate }));
+    const started = await api(`/api/jobs/${job.id}/relogin`, "POST", {});
+    assert.equal(started.status, 200, JSON.stringify(started.body));
+    if (cancelCandidate) {
+      await waitFor(async () => {
+        try { return JSON.parse(await fs.readFile(checkpointPath, "utf8")).candidateProxy === currentProxy; } catch { return false; }
+      });
+      const canceled = await api(`/api/jobs/${job.id}/cancel`, "POST", {});
+      assert.equal(canceled.status, 200, JSON.stringify(canceled.body));
+      await waitForStatus(email, (value) => value.status === "canceled");
+    } else {
+      await waitForStatus(email, (value) => value.status === "failed");
+      assert.equal(JSON.parse(await fs.readFile(checkpointPath, "utf8")).candidateProxy, currentProxy);
+    }
+    await setGlobalProxy("");
+    await stopConsole();
+    await startConsole();
+    await fs.writeFile(controlPath, JSON.stringify({ failSaved: false, failCurrent: true }));
+    await fs.writeFile(tracePath, "");
+    const retriedOriginal = await api(`/api/jobs/${job.id}/retry`, "POST", {});
+    assert.equal(retriedOriginal.status, 200, JSON.stringify(retriedOriginal.body));
+    await waitForStatus(email, (value) => value.status === "completed");
+    const afterRestart = (await fs.readFile(tracePath, "utf8")).trim().split("\n").map(JSON.parse);
+    assert.deepEqual(afterRestart.map((value) => value.proxy), [savedProxy]);
+    assert.equal(afterRestart[0].checkpointExists, false, "the original proxy must start without candidate cookies");
+    assert.equal(afterRestart[0].resumeCheckpoint, false, "retry must not request a discarded candidate checkpoint");
+  }
+
   for (const [name, globalProxy] of [["missing", ""], ["same", savedProxy]]) {
-    const account = await prepare(name);
+    const account = await prepare(name, { signal: "network" });
     await setGlobalProxy(globalProxy);
     await relogin(account, false);
     assert.deepEqual((await attempts(account)).map((value) => value.proxy), Array(4).fill(savedProxy));
@@ -546,6 +684,29 @@ async function testProxyFallback(config) {
   await setGlobalProxy(currentProxy);
   await relogin(business, false);
   assert.deepEqual((await attempts(business)).map((value) => value.proxy), [savedProxy]);
+
+  // Each candidate has an independent budget, and the original binding counts toward five IPs.
+  const poolUrls = Array.from({ length: 6 }, (_, index) => `socks5h://pool-${index}.example:5000`);
+  const poolSaved = await api("/api/settings", "POST", { accountProxies: poolUrls.map((proxyUrl) => ({ proxyUrl })) });
+  assert.equal(poolSaved.status, 200);
+  await waitFor(async () => (await api("/api/settings")).body.accountProxies.every((item) => item.status === "available" && !item.checking));
+  const exhausted = await prepare("five-ip-limit", { signal: "network", failCurrent: true });
+  await relogin(exhausted, false);
+  const exhaustedProxies = (await attempts(exhausted)).map((value) => value.proxy);
+  assert.equal(exhaustedProxies.length, 20, "five IPs allow an initial attempt and three retries each");
+  assert.equal(new Set(exhaustedProxies).size, 5);
+  assert.deepEqual(exhaustedProxies.slice(0, 4), Array(4).fill(savedProxy));
+  for (const proxy of new Set(exhaustedProxies)) assert.equal(exhaustedProxies.filter((value) => value === proxy).length, 4);
+  assert.ok(exhaustedProxies.slice(4).every((proxy) => poolUrls.includes(proxy)));
+  await setGlobalProxy("");
+  await stopConsole();
+  await startConsole();
+  await fs.writeFile(exhausted.controlPath, JSON.stringify({ failSaved: false }));
+  await fs.writeFile(exhausted.tracePath, "");
+  await relogin(exhausted, true);
+  assert.deepEqual((await attempts(exhausted)).map((value) => value.proxy), [savedProxy], "all failed candidates must preserve the saved binding across restart");
+
+  await setGlobalProxy(currentProxy);
 
   // The monitor uses the same fallback for each account in a batch.
   const batch = await Promise.all(["batch-one", "batch-two"].map((name) => prepare(name)));
@@ -558,7 +719,7 @@ async function testProxyFallback(config) {
   for (const account of batch) {
     await waitFor(async () => remoteAccounts.get(account.id).status === "active");
     await waitForStatus(account.email, (value) => value.status === "completed" && value.attempt === 2);
-    assert.deepEqual((await attempts(account)).map((value) => value.proxy), [savedProxy, currentProxy]);
+    assert.deepEqual((await attempts(account)).map((value) => value.proxy), [...Array(4).fill(savedProxy), currentProxy]);
     assert.equal(remoteAccounts.get(account.id).status, "active");
   }
   monitorAccountIds.clear();

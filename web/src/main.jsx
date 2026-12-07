@@ -44,6 +44,7 @@ const SMS_PROVIDER_SETTINGS_KEY = "chatgpt-onboarding.sms-provider-settings-v1";
 const MAIL_REQUEST_SETTINGS_KEY = "chatgpt-onboarding.mail-request-settings-v1";
 const SUB2API_UPLOAD_SETTINGS_KEY = "chatgpt-onboarding.sub2api-upload-settings-v1";
 const ACCOUNT_PROXY_STORAGE_KEY = "chatgpt-onboarding.account-proxy-v1";
+const PROXY_POOL_MIGRATED_STORAGE_KEY = "chatgpt-onboarding.proxy-pool-migrated-v1";
 const SMS_PROVIDER_EXTERNAL_LINKS = {
   luban: {
     href: "https://lubansms.com/",
@@ -126,7 +127,14 @@ function App() {
     intervalMinutes: 2,
   });
   const [uploadNotice, setUploadNotice] = useState("");
-  const [accountProxyUrl, setAccountProxyUrl] = useState(() => readLocalTextSetting(ACCOUNT_PROXY_STORAGE_KEY));
+  const [accountProxies, setAccountProxies] = useState([]);
+  const [proxyPoolNextCheckAt, setProxyPoolNextCheckAt] = useState(null);
+  const [proxyPoolOpen, setProxyPoolOpen] = useState(false);
+  const [proxyPoolDraft, setProxyPoolDraft] = useState([]);
+  const [proxyPoolSaving, setProxyPoolSaving] = useState(false);
+  const [proxyPoolCheckingIds, setProxyPoolCheckingIds] = useState([]);
+  const [proxyPoolError, setProxyPoolError] = useState("");
+  const [proxyCheckTarget, setProxyCheckTarget] = useState("");
   const [proxyCheckOpen, setProxyCheckOpen] = useState(false);
   const [proxyChecking, setProxyChecking] = useState(false);
   const [proxyCheckSolver, setProxyCheckSolver] = useState(false);
@@ -141,7 +149,6 @@ function App() {
   useEffect(() => writeLocalJson(SMS_PROVIDER_SETTINGS_KEY, smsSettings), [smsSettings]);
   useEffect(() => writeLocalJson(MAIL_REQUEST_SETTINGS_KEY, mailRequestSettings), [mailRequestSettings]);
   useEffect(() => writeLocalJson(SUB2API_UPLOAD_SETTINGS_KEY, sub2apiSettings), [sub2apiSettings]);
-  useEffect(() => writeLocalTextSetting(ACCOUNT_PROXY_STORAGE_KEY, accountProxyUrl.trim()), [accountProxyUrl]);
 
   useEffect(() => {
     let stopped = false;
@@ -208,8 +215,15 @@ function App() {
         const localProxy = readLocalTextSetting(ACCOUNT_PROXY_STORAGE_KEY);
         const localSms = readSmsProviderSettings();
         const localMail = readMailRequestSettings();
-        if (data.accountProxyUrl) setAccountProxyUrl(data.accountProxyUrl);
-        else if (localProxy) await apiFetch(token, "/api/settings", { method: "POST", body: JSON.stringify({ accountProxyUrl: localProxy }) });
+        let proxyData = data;
+        // 旧浏览器代理只迁移一次，避免已删除的代理池被本地旧值重新填回。
+        if (!data.accountProxies?.length && localProxy && !readLocalTextSetting(PROXY_POOL_MIGRATED_STORAGE_KEY)) {
+          proxyData = await apiFetch(token, "/api/settings", { method: "POST", body: JSON.stringify({ accountProxies: [{ proxyUrl: localProxy }] }) });
+        }
+        if (stopped) return;
+        applyProxyPool(proxyData);
+        writeLocalTextSetting(PROXY_POOL_MIGRATED_STORAGE_KEY, "1");
+        writeLocalTextSetting(ACCOUNT_PROXY_STORAGE_KEY, "");
         if (data.smsSettings) setSmsSettings(data.smsSettings);
         else await apiFetch(token, "/api/settings", { method: "POST", body: JSON.stringify({ smsSettings: localSms }) }).catch(() => {});
         if (data.mailRequestConfig) setMailRequestSettings(normalizeMailRequestSettings(data.mailRequestConfig));
@@ -225,14 +239,19 @@ function App() {
 
   useEffect(() => {
     if (!token || !settingsLoaded) return undefined;
-    const timer = window.setTimeout(() => {
-      void apiFetch(token, "/api/settings", {
-        method: "POST",
-        body: JSON.stringify({ accountProxyUrl: accountProxyUrl.trim() }),
-      }).catch(() => {});
-    }, 500);
-    return () => window.clearTimeout(timer);
-  }, [token, settingsLoaded, accountProxyUrl]);
+    let stopped = false;
+    let timer;
+    const poll = async () => {
+      try {
+        const data = await apiFetch(token, "/api/settings");
+        // 后台状态刷新只更新已保存列表，不覆盖用户正在编辑的草稿。
+        if (!stopped) applyProxyPool(data);
+      } catch {}
+      if (!stopped) timer = window.setTimeout(poll, 5_000);
+    };
+    timer = window.setTimeout(poll, 5_000);
+    return () => { stopped = true; window.clearTimeout(timer); };
+  }, [token, settingsLoaded]);
 
   useEffect(() => {
     if (!token) return undefined;
@@ -644,7 +663,7 @@ function App() {
     try {
       const data = await apiFetch(token, "/api/jobs", {
         method: "POST",
-        body: JSON.stringify({ email: email.trim(), proxyUrl: accountProxyUrl.trim(), registerOnly }),
+        body: JSON.stringify({ email: email.trim(), registerOnly }),
       });
       setPage(1);
       if (page === 1) setJobs((current) => mergeJobs([data.job], current).slice(0, pageSize));
@@ -664,7 +683,7 @@ function App() {
     try {
       const data = await apiFetch(token, "/api/jobs/batch", {
         method: "POST",
-        body: JSON.stringify({ text: batchText, proxyUrl: accountProxyUrl.trim(), registerOnly: batchRegisterOnly }),
+        body: JSON.stringify({ text: batchText, registerOnly: batchRegisterOnly }),
       });
       setPage(1);
       if (page === 1) setJobs((current) => mergeJobs(data.jobs, current).slice(0, pageSize));
@@ -805,7 +824,7 @@ function App() {
     try {
       await apiFetch(token, "/api/jobs/reauthorize-batch", {
         method: "POST",
-        body: JSON.stringify({ ids: [...selectedJobIds], proxyUrl: accountProxyUrl.trim() }),
+        body: JSON.stringify({ ids: [...selectedJobIds] }),
       });
       setSelectedJobIds(new Set());
       setError("");
@@ -825,7 +844,7 @@ function App() {
     try {
       const data = await apiFetch(token, "/api/jobs/setup-2fa-batch", {
         method: "POST",
-        body: JSON.stringify({ ids: [...selectedJobIds], proxyUrl: accountProxyUrl.trim() }),
+        body: JSON.stringify({ ids: [...selectedJobIds] }),
       });
       setUploadNotice(`已开始为 ${data.started} 个账号设置 2FA${data.skipped ? `，跳过 ${data.skipped} 个` : ""}`);
       setSelectedJobIds(new Set());
@@ -846,7 +865,7 @@ function App() {
     try {
       const data = await apiFetch(token, "/api/jobs/add-password-batch", {
         method: "POST",
-        body: JSON.stringify({ ids: [...selectedJobIds], proxyUrl: accountProxyUrl.trim() }),
+        body: JSON.stringify({ ids: [...selectedJobIds] }),
       });
       setUploadNotice(`已开始为 ${data.started} 个账号添加密码${data.skipped ? `，跳过 ${data.skipped} 个` : ""}`);
       setSelectedJobIds(new Set());
@@ -867,7 +886,7 @@ function App() {
     try {
       const data = await apiFetch(token, "/api/jobs/relogin-batch", {
         method: "POST",
-        body: JSON.stringify({ ids: [...selectedJobIds], proxyUrl: accountProxyUrl.trim() }),
+        body: JSON.stringify({ ids: [...selectedJobIds] }),
       });
       setUploadNotice(`已开始重新登录并授权 ${data.started} 个账号${data.skipped ? `，跳过 ${data.skipped} 个` : ""}`);
       setSelectedJobIds(new Set());
@@ -934,13 +953,63 @@ function App() {
     }
   }
 
-  async function checkAccountProxy() {
-    const proxyUrl = accountProxyUrl.trim();
+  function applyProxyPool(data) {
+    setAccountProxies(Array.isArray(data.accountProxies) ? data.accountProxies : []);
+    setProxyPoolNextCheckAt(data.proxyPoolNextCheckAt || data.proxyPool?.nextCheckAt || data.nextCheckAt || null);
+  }
+
+  function openProxyPool() {
+    setProxyPoolDraft(accountProxies.map(({ id, proxyUrl }) => ({ id, proxyUrl })));
+    setProxyPoolError("");
+    setProxyPoolOpen(true);
+  }
+
+  async function saveProxyPool(event) {
+    event.preventDefault();
+    if (proxyPoolSaving) return;
+    setProxyPoolSaving(true);
+    setProxyPoolError("");
+    try {
+      const data = await apiFetch(token, "/api/settings", {
+        method: "POST",
+        body: JSON.stringify({ accountProxies: proxyPoolDraft.map(({ id, proxyUrl }) => ({ ...(id ? { id } : {}), proxyUrl: proxyUrl.trim() })) }),
+      });
+      applyProxyPool(data);
+      writeLocalTextSetting(PROXY_POOL_MIGRATED_STORAGE_KEY, "1");
+      writeLocalTextSetting(ACCOUNT_PROXY_STORAGE_KEY, "");
+      setProxyPoolOpen(false);
+    } catch (requestError) {
+      setProxyPoolError(requestError.message);
+    } finally {
+      setProxyPoolSaving(false);
+    }
+  }
+
+  async function checkProxyPool(ids) {
+    if (proxyPoolCheckingIds.length) return;
+    setProxyPoolCheckingIds(ids || accountProxies.map((proxy) => proxy.id));
+    setProxyPoolError("");
+    try {
+      const data = await apiFetch(token, "/api/proxy-pool/check", {
+        method: "POST",
+        body: JSON.stringify(ids ? { ids } : {}),
+      });
+      applyProxyPool(data);
+    } catch (requestError) {
+      setProxyPoolError(requestError.message);
+    } finally {
+      setProxyPoolCheckingIds([]);
+    }
+  }
+
+  async function checkAccountProxy(target = proxyCheckTarget) {
+    const proxyUrl = target.trim();
     if (!proxyUrl) {
       setError("请先填写代理地址");
       return;
     }
     if (proxyChecking) return;
+    setProxyCheckTarget(proxyUrl);
     setProxyChecking(true);
     setProxyCheckError("");
     setProxyCheckResults([]);
@@ -1152,43 +1221,42 @@ function App() {
           </button>
         </div>
 
-        <div className="provider-toolbar account-proxy-toolbar" aria-label="代理 IP 配置">
-          <div className="provider-heading"><Globe2 size={17} /><strong>代理 IP</strong></div>
-          <div className="account-proxy-input">
-            <label className="provider-field account-proxy-field" title="支持 http://、https://、socks5:// 和 socks5h://；用户名中包含 -sid- 时会自动轮换会话编号">
-              <Globe2 size={15} aria-hidden="true" />
-              <input
-                value={accountProxyUrl}
-                onChange={(event) => setAccountProxyUrl(event.target.value)}
-                placeholder="socks5h://用户名:密码@主机:端口"
-                spellCheck="false"
-                aria-label="代理 IP 地址"
-              />
-            </label>
-          </div>
-          <span className={`provider-ready ${accountProxyUrl.trim() ? "" : "incomplete"}`}>
-            {accountProxyUrl.trim() ? <Check size={14} /> : <CircleAlert size={14} />}
-            {accountProxyUrl.trim() ? "已配置，按账号检测出口" : "未配置，使用本地 IP"}
+        <div className="provider-toolbar account-proxy-toolbar" aria-label="代理 IP 池配置">
+          <div className="provider-heading"><Globe2 size={17} /><strong>代理 IP 池</strong></div>
+          <span className="provider-name">{accountProxies.length ? `已录入 ${accountProxies.length} 个 IP` : "未配置，使用本地 IP"}</span>
+          <span className={`provider-ready ${accountProxies.some((proxy) => proxy.status === "available") ? "" : "incomplete"}`}>
+            {accountProxies.some((proxy) => proxy.checking) || proxyPoolCheckingIds.length
+              ? <LoaderCircle className="spin" size={14} />
+              : accountProxies.some((proxy) => proxy.status === "available") ? <Check size={14} /> : <CircleAlert size={14} />}
+            {accountProxies.length ? `${accountProxies.filter((proxy) => proxy.status === "available").length} 个可用 · 每 30 分钟自动检测` : "添加代理后自动检测出口"}
           </span>
-          <button
-            type="button"
-            className="secondary-button proxy-check-button"
-            onClick={checkAccountProxy}
-            disabled={!token || !accountProxyUrl.trim() || proxyChecking}
-            title="用与登录相同的链路检测代理出口，并按 TLS 指纹逐个对比"
-          >
-            {proxyChecking ? <LoaderCircle className="spin" size={16} /> : <ShieldCheck size={16} />}
-            {proxyChecking ? "检测中" : "检测出口"}
+          <button type="button" className="secondary-button proxy-check-button" onClick={() => checkProxyPool()} disabled={!token || !accountProxies.length || Boolean(proxyPoolCheckingIds.length)}>
+            {proxyPoolCheckingIds.length ? <LoaderCircle className="spin" size={16} /> : <ShieldCheck size={16} />}检测全部
           </button>
-          <a
-            className="provider-external-link"
-            href="https://invite.zooproxy.com/share/ez2v2jdb7"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <ExternalLink size={13} aria-hidden="true" />
-            点击获取代理 IP
+          <button type="button" className="secondary-button provider-settings-button" onClick={openProxyPool} disabled={!token || !settingsLoaded}>
+            <Settings2 size={16} />管理 IP
+          </button>
+          <a className="provider-external-link" href="https://invite.zooproxy.com/share/ez2v2jdb7" target="_blank" rel="noopener noreferrer">
+            <ExternalLink size={13} aria-hidden="true" />点击获取代理 IP
           </a>
+          {proxyPoolError && !proxyPoolOpen && <span className="proxy-pool-error" role="alert">{proxyPoolError}</span>}
+          {accountProxies.length > 0 && (
+            <div className="proxy-pool-summary-list">
+              {accountProxies.map((proxy) => (
+                <div key={proxy.id} className="proxy-pool-summary-item">
+                  <span className={`proxy-pool-status ${proxy.status}`}>{proxy.checking || proxyPoolCheckingIds.includes(proxy.id) ? "检测中" : proxyPoolStatusLabel(proxy.status)}</span>
+                  <span title={maskProxyUrl(proxy.proxyUrl)}>{maskProxyUrl(proxy.proxyUrl)}</span>
+                  <small>{proxy.exitIp ? `出口 ${proxy.exitIp}${proxy.exitLoc ? ` · ${proxy.exitLoc}` : ""}${proxy.exitColo ? ` · ${proxy.exitColo}` : ""}` : "尚无出口信息"}</small>
+                  {proxy.error && <small className="proxy-pool-error">{proxy.error}</small>}
+                  {proxy.exitIpError && <small className="proxy-pool-error">出口 IP 获取失败：{proxy.exitIpError}</small>}
+                  <small>{proxy.checkedAt ? `${proxy.source === "manual" ? "手动" : "自动"}检测 · ${new Date(proxy.checkedAt).toLocaleString()}` : "尚未检测"}</small>
+                  <button type="button" className="selection-text-button" onClick={() => checkProxyPool([proxy.id])} disabled={Boolean(proxyPoolCheckingIds.length)}>检测出口</button>
+                  <button type="button" className="selection-text-button" onClick={() => checkAccountProxy(proxy.proxyUrl)} disabled={proxyChecking}>指纹诊断</button>
+                </div>
+              ))}
+              {proxyPoolNextCheckAt && <small className="proxy-pool-next-check">下次自动检测：{new Date(proxyPoolNextCheckAt).toLocaleString()}</small>}
+            </div>
+          )}
         </div>
 
         <div className="provider-toolbar tls-profile-toolbar" aria-label="TLS 指纹配置">
@@ -1371,7 +1439,6 @@ function App() {
                     totpSetupAvailable={Boolean(features.totpSetup)}
                     passwordAddAvailable={Boolean(features.passwordAdd)}
                     forceReloginAvailable={Boolean(features.forceRelogin)}
-                    accountProxyUrl={accountProxyUrl}
                   />
                   {expandedJobId === job.id && (
                     <tr className="log-row">
@@ -1898,6 +1965,40 @@ function App() {
           </form>
         </div>
       )}
+      {proxyPoolOpen && (
+        <div className="modal-backdrop" role="presentation" onMouseDown={(event) => {
+          if (event.target === event.currentTarget && !proxyPoolSaving) setProxyPoolOpen(false);
+        }}>
+          <form className="batch-dialog proxy-pool-dialog" role="dialog" aria-modal="true" aria-labelledby="proxy-pool-title" onSubmit={saveProxyPool}>
+            <div className="dialog-header">
+              <div>
+                <h2 id="proxy-pool-title">管理代理 IP</h2>
+                <span>支持 http、https、socks5 和 socks5h；新增或修改后自动检测出口</span>
+              </div>
+              <button type="button" className="icon-button" onClick={() => setProxyPoolOpen(false)} disabled={proxyPoolSaving} title="关闭"><X size={18} /></button>
+            </div>
+            <div className="proxy-pool-draft-list">
+              {proxyPoolDraft.map((proxy, index) => (
+                <div key={proxy.id || `new-${index}`} className="proxy-pool-draft-row">
+                  <label className="provider-field">
+                    <Globe2 size={15} aria-hidden="true" />
+                    <input value={proxy.proxyUrl} onChange={(event) => setProxyPoolDraft((current) => current.map((item, position) => position === index ? { ...item, proxyUrl: event.target.value } : item))} placeholder="socks5h://用户名:密码@主机:端口" aria-label={`代理 IP ${index + 1}`} spellCheck="false" autoComplete="off" disabled={proxyPoolSaving} required />
+                  </label>
+                  <button type="button" className="icon-button" onClick={() => setProxyPoolDraft((current) => current.filter((_, position) => position !== index))} disabled={proxyPoolSaving} title={`删除代理 IP ${index + 1}`}><Trash2 size={16} /></button>
+                </div>
+              ))}
+              {!proxyPoolDraft.length && <div className="dialog-hint">尚未添加代理 IP。清空并保存后，新任务使用本地 IP。</div>}
+            </div>
+            <button type="button" className="secondary-button" onClick={() => setProxyPoolDraft((current) => [...current, { proxyUrl: "" }])} disabled={proxyPoolSaving}><Plus size={16} />添加 IP</button>
+            <div className="dialog-hint">保存后生效。已有任务保留绑定的 IP；网络失败达到重试上限时，会从可用 IP 中自动切换。</div>
+            {proxyPoolError && <div className="dialog-error" role="alert"><CircleAlert size={15} />{proxyPoolError}</div>}
+            <div className="dialog-footer">
+              <button type="button" className="cancel-button" onClick={() => setProxyPoolOpen(false)} disabled={proxyPoolSaving}>取消</button>
+              <button type="submit" className="primary-button" disabled={proxyPoolSaving}>{proxyPoolSaving ? <LoaderCircle className="spin" size={17} /> : <Check size={17} />}保存</button>
+            </div>
+          </form>
+        </div>
+      )}
       {proxyCheckOpen && (
         <div className="modal-backdrop" role="presentation" onMouseDown={(event) => {
           if (event.target === event.currentTarget && !proxyChecking) setProxyCheckOpen(false);
@@ -1905,8 +2006,8 @@ function App() {
           <div className="batch-dialog proxy-check-dialog" role="dialog" aria-modal="true" aria-labelledby="proxy-check-title">
             <div className="dialog-header">
               <div>
-                <h2 id="proxy-check-title">代理出口检测</h2>
-                <span>与登录完全相同的链路：Chrome 指纹访问 chatgpt.com，按指纹逐个对比</span>
+                <h2 id="proxy-check-title">代理指纹诊断</h2>
+                <span>{maskProxyUrl(proxyCheckTarget)} · 按指纹对比访问 chatgpt.com 的结果</span>
               </div>
               <button type="button" className="icon-button" onClick={() => setProxyCheckOpen(false)} disabled={proxyChecking} title="关闭">
                 <X size={18} />
@@ -1963,7 +2064,7 @@ function App() {
             )}
             <div className="dialog-footer">
               <button type="button" className="cancel-button" onClick={() => setProxyCheckOpen(false)} disabled={proxyChecking}>关闭</button>
-              <button type="button" className="primary-button" onClick={checkAccountProxy} disabled={proxyChecking || !accountProxyUrl.trim()}>
+              <button type="button" className="primary-button" onClick={() => checkAccountProxy()} disabled={proxyChecking || !proxyCheckTarget}>
                 {proxyChecking ? <LoaderCircle className="spin" size={17} /> : <ShieldCheck size={17} />}
                 {proxyChecking ? "检测中" : "开始检测"}
               </button>
@@ -2022,7 +2123,22 @@ function EmptyState({ filtered = false }) {
   );
 }
 
-function JobRow({ job, token, expanded, onToggleLogs, onError, selected, onSelectionStart, onSelectionEnter, onSelectionClick, selectionSupported, smsProviderAvailable, smsProvider, onUpload, onSub2Update, sub2apiUploadAvailable, sub2apiReloginConfigured, totpSetupAvailable, passwordAddAvailable, forceReloginAvailable, accountProxyUrl }) {
+function maskProxyUrl(value) {
+  try {
+    const parsed = new URL(value);
+    if (parsed.username) parsed.username = "***";
+    if (parsed.password) parsed.password = "***";
+    return parsed.toString();
+  } catch {
+    return "代理地址格式无效";
+  }
+}
+
+function proxyPoolStatusLabel(status) {
+  return status === "available" ? "可用" : status === "unavailable" ? "不可用" : "未检测";
+}
+
+function JobRow({ job, token, expanded, onToggleLogs, onError, selected, onSelectionStart, onSelectionEnter, onSelectionClick, selectionSupported, smsProviderAvailable, smsProvider, onUpload, onSub2Update, sub2apiUploadAvailable, sub2apiReloginConfigured, totpSetupAvailable, passwordAddAvailable, forceReloginAvailable }) {
   const [value, setValue] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [pendingRelogin, setPendingRelogin] = useState(null);
@@ -2065,7 +2181,7 @@ function JobRow({ job, token, expanded, onToggleLogs, onError, selected, onSelec
     try {
       await apiFetch(token, `/api/jobs/${job.id}/retry`, {
         method: "POST",
-        body: JSON.stringify({ proxyUrl: accountProxyUrl.trim() }),
+        body: JSON.stringify({}),
       });
       onError("");
     } catch (requestError) {
@@ -2080,7 +2196,7 @@ function JobRow({ job, token, expanded, onToggleLogs, onError, selected, onSelec
     try {
       await apiFetch(token, `/api/jobs/${job.id}/regenerate`, {
         method: "POST",
-        body: JSON.stringify({ proxyUrl: accountProxyUrl.trim() }),
+        body: JSON.stringify({}),
       });
       onError("");
     } catch (requestError) {
@@ -2095,7 +2211,7 @@ function JobRow({ job, token, expanded, onToggleLogs, onError, selected, onSelec
     try {
       await apiFetch(token, `/api/jobs/${job.id}/relogin`, {
         method: "POST",
-        body: JSON.stringify({ proxyUrl: accountProxyUrl.trim() }),
+        body: JSON.stringify({}),
       });
       onError("");
     } catch (requestError) {
@@ -2130,7 +2246,7 @@ function JobRow({ job, token, expanded, onToggleLogs, onError, selected, onSelec
     try {
       await apiFetch(token, `/api/jobs/${job.id}/setup-2fa`, {
         method: "POST",
-        body: JSON.stringify({ proxyUrl: accountProxyUrl.trim() }),
+        body: JSON.stringify({}),
       });
       onError("");
     } catch (requestError) {
@@ -2146,7 +2262,7 @@ function JobRow({ job, token, expanded, onToggleLogs, onError, selected, onSelec
     try {
       await apiFetch(token, `/api/jobs/${job.id}/add-password`, {
         method: "POST",
-        body: JSON.stringify({ proxyUrl: accountProxyUrl.trim() }),
+        body: JSON.stringify({}),
       });
       onError("");
     } catch (requestError) {

@@ -99,17 +99,28 @@ try {
       await fs.appendFile(`${args.sub2apiOut}.proxy-fallback-attempts.jsonl`, JSON.stringify({
         proxy,
         checkpointExists: Boolean(checkpointPath && await fileExists(checkpointPath)),
+        resumeCheckpoint: Boolean(args.resumeCheckpoint),
       }) + "\n");
       const isSavedProxy = new URL(proxy).hostname === "saved-proxy.example";
       if (control.writeCheckpoint && isSavedProxy && checkpointPath) {
         await fs.writeFile(checkpointPath, JSON.stringify({ version: 1, stage: "phone_required", email: args.email, cookies: [] }));
+      }
+      if (control.writeCandidateCheckpoint && !isSavedProxy && checkpointPath) {
+        await fs.writeFile(checkpointPath, JSON.stringify({ version: 1, stage: "phone_required", email: args.email, cookies: [], candidateProxy: proxy }));
+        console.log("[checkpoint] Saved verified email login state.");
+        if (control.holdCandidate) await new Promise((resolve) => setTimeout(resolve, 60_000));
       }
       if (control.businessFailure || (isSavedProxy ? control.failSaved !== false : control.failCurrent)) {
         const message = control.businessFailure
           ? "[error] HTTP 401: incorrect_password"
           : control.signal === "connection"
             ? "[proxy-risk-retry] PROXY_CONNECTION_RETRY: simulated TLS connection failure"
+            : control.signal === "network"
+              ? "[network-retry] TimeoutError: simulated proxy request timed out"
+            : control.signal === "risk"
+              ? "[proxy-risk-retry] PROXY_RISK_CONTROL: simulated security-check page"
             : "[network-retry] ProxyError: curl: (97) User was rejected by the SOCKS5 server (1 1)";
+        if (control.signal === "risk") console.log(`[proxy-session-attempt] ${crypto.randomUUID()}`);
         console.error(message);
         process.exitCode = 1;
         return;
