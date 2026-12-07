@@ -131,6 +131,8 @@ function App() {
   const [proxyPoolNextCheckAt, setProxyPoolNextCheckAt] = useState(null);
   const [proxyPoolOpen, setProxyPoolOpen] = useState(false);
   const [proxyPoolDraft, setProxyPoolDraft] = useState([]);
+  const [proxyPoolImportText, setProxyPoolImportText] = useState("");
+  const [proxyPoolImportNotice, setProxyPoolImportNotice] = useState("");
   const [proxyPoolSaving, setProxyPoolSaving] = useState(false);
   const [proxyPoolCheckingIds, setProxyPoolCheckingIds] = useState([]);
   const [proxyPoolError, setProxyPoolError] = useState("");
@@ -960,19 +962,53 @@ function App() {
 
   function openProxyPool() {
     setProxyPoolDraft(accountProxies.map(({ id, proxyUrl }) => ({ id, proxyUrl })));
+    setProxyPoolImportText("");
+    setProxyPoolImportNotice("");
     setProxyPoolError("");
     setProxyPoolOpen(true);
+  }
+
+  function importProxyPoolLines() {
+    const entries = [];
+    setProxyPoolError("");
+    setProxyPoolImportNotice("");
+    // 先校验整批再追加，错误时保留输入，并按标准 URL 去重。
+    const known = new Set(proxyPoolDraft.map(({ proxyUrl }) => {
+      try { return new URL(proxyUrl.trim()).toString(); } catch { return proxyUrl.trim(); }
+    }));
+    const lines = proxyPoolImportText.split(/\r\n|\n|\r/);
+    for (let index = 0; index < lines.length; index += 1) {
+      const text = lines[index].trim();
+      if (!text) continue;
+      let parsed;
+      try { parsed = new URL(text); } catch {}
+      if (!parsed || !["http:", "https:", "socks5:", "socks5h:"].includes(parsed.protocol) || !parsed.hostname) {
+        setProxyPoolError(`第 ${index + 1} 行代理地址无效，请使用完整的 http://、https://、socks5:// 或 socks5h:// 地址`);
+        return null;
+      }
+      const proxyUrl = parsed.toString();
+      if (known.has(proxyUrl)) continue;
+      known.add(proxyUrl);
+      entries.push({ proxyUrl });
+    }
+    const nextDraft = [...proxyPoolDraft.filter(({ proxyUrl }) => proxyUrl.trim()), ...entries];
+    setProxyPoolDraft(nextDraft);
+    setProxyPoolImportText("");
+    setProxyPoolImportNotice(entries.length ? `已添加 ${entries.length} 个 IP 到列表，点击保存后生效` : "没有新的 IP，重复地址已跳过");
+    return nextDraft;
   }
 
   async function saveProxyPool(event) {
     event.preventDefault();
     if (proxyPoolSaving) return;
+    const draft = proxyPoolImportText.trim() ? importProxyPoolLines() : proxyPoolDraft;
+    if (!draft) return;
     setProxyPoolSaving(true);
     setProxyPoolError("");
     try {
       const data = await apiFetch(token, "/api/settings", {
         method: "POST",
-        body: JSON.stringify({ accountProxies: proxyPoolDraft.map(({ id, proxyUrl }) => ({ ...(id ? { id } : {}), proxyUrl: proxyUrl.trim() })) }),
+        body: JSON.stringify({ accountProxies: draft.map(({ id, proxyUrl }) => ({ ...(id ? { id } : {}), proxyUrl: proxyUrl.trim() })) }),
       });
       applyProxyPool(data);
       writeLocalTextSetting(PROXY_POOL_MIGRATED_STORAGE_KEY, "1");
@@ -1230,7 +1266,7 @@ function App() {
               : accountProxies.some((proxy) => proxy.status === "available") ? <Check size={14} /> : <CircleAlert size={14} />}
             {accountProxies.length ? `${accountProxies.filter((proxy) => proxy.status === "available").length} 个可用 · 每 30 分钟自动检测` : "添加代理后自动检测出口"}
           </span>
-          <button type="button" className="secondary-button proxy-check-button" onClick={() => checkProxyPool()} disabled={!token || !accountProxies.length || Boolean(proxyPoolCheckingIds.length)}>
+          <button type="button" className="secondary-button proxy-check-button" onClick={() => checkProxyPool()} disabled={!token || !accountProxies.length || Boolean(proxyPoolCheckingIds.length)} title="并发检测所有代理出口，最多同时检测 5 个 IP">
             {proxyPoolCheckingIds.length ? <LoaderCircle className="spin" size={16} /> : <ShieldCheck size={16} />}检测全部
           </button>
           <button type="button" className="secondary-button provider-settings-button" onClick={openProxyPool} disabled={!token || !settingsLoaded}>
@@ -1978,18 +2014,29 @@ function App() {
               <button type="button" className="icon-button" onClick={() => setProxyPoolOpen(false)} disabled={proxyPoolSaving} title="关闭"><X size={18} /></button>
             </div>
             <div className="proxy-pool-draft-list">
-              {proxyPoolDraft.map((proxy, index) => (
-                <div key={proxy.id || `new-${index}`} className="proxy-pool-draft-row">
-                  <label className="provider-field">
-                    <Globe2 size={15} aria-hidden="true" />
-                    <input value={proxy.proxyUrl} onChange={(event) => setProxyPoolDraft((current) => current.map((item, position) => position === index ? { ...item, proxyUrl: event.target.value } : item))} placeholder="socks5h://用户名:密码@主机:端口" aria-label={`代理 IP ${index + 1}`} spellCheck="false" autoComplete="off" disabled={proxyPoolSaving} required />
-                  </label>
-                  <button type="button" className="icon-button" onClick={() => setProxyPoolDraft((current) => current.filter((_, position) => position !== index))} disabled={proxyPoolSaving} title={`删除代理 IP ${index + 1}`}><Trash2 size={16} /></button>
-                </div>
-              ))}
+              {proxyPoolDraft.map((proxy, index) => {
+                const saved = accountProxies.find((item) => item.id === proxy.id && item.proxyUrl === proxy.proxyUrl.trim());
+                return (
+                  <div key={proxy.id || `new-${index}`} className="proxy-pool-draft-row">
+                    <label className="provider-field">
+                      <Globe2 size={15} aria-hidden="true" />
+                      <input value={proxy.proxyUrl} onChange={(event) => setProxyPoolDraft((current) => current.map((item, position) => position === index ? { ...item, proxyUrl: event.target.value } : item))} placeholder="socks5h://用户名:密码@主机:端口" aria-label={`代理 IP ${index + 1}`} spellCheck="false" autoComplete="off" disabled={proxyPoolSaving} required />
+                    </label>
+                    {saved && <span className={`proxy-pool-status ${saved.status}`} title={saved.error || (saved.exitIp ? `出口 IP：${saved.exitIp}` : "尚无出口信息")}>{saved.checking || proxyPoolCheckingIds.includes(proxy.id) ? "检测中" : proxyPoolStatusLabel(saved.status)}</span>}
+                    <button type="button" className="selection-text-button" onClick={() => checkProxyPool([proxy.id])} disabled={proxyPoolSaving || Boolean(proxyPoolCheckingIds.length) || !saved} title="仅检测此 IP；新增或修改地址后请先保存">
+                      {proxyPoolCheckingIds.includes(proxy.id) ? "检测中" : "检测出口"}
+                    </button>
+                    <button type="button" className="icon-button" onClick={() => setProxyPoolDraft((current) => current.filter((_, position) => position !== index))} disabled={proxyPoolSaving} title={`删除代理 IP ${index + 1}`}><Trash2 size={16} /></button>
+                  </div>
+                );
+              })}
               {!proxyPoolDraft.length && <div className="dialog-hint">尚未添加代理 IP。清空并保存后，新任务使用本地 IP。</div>}
             </div>
             <button type="button" className="secondary-button" onClick={() => setProxyPoolDraft((current) => [...current, { proxyUrl: "" }])} disabled={proxyPoolSaving}><Plus size={16} />添加 IP</button>
+            <label className="proxy-pool-import-label" htmlFor="proxy-pool-import">批量导入 IP（每行一个）</label>
+            <textarea id="proxy-pool-import" className="proxy-pool-import-text" value={proxyPoolImportText} onChange={(event) => setProxyPoolImportText(event.target.value)} placeholder={"socks5h://用户名:密码@主机:端口\nhttp://主机:端口"} rows={4} spellCheck="false" autoComplete="off" disabled={proxyPoolSaving} />
+            <button type="button" className="secondary-button" onClick={importProxyPoolLines} disabled={proxyPoolSaving || !proxyPoolImportText.trim()}><ListPlus size={16} />导入到列表</button>
+            {proxyPoolImportNotice && <div className="dialog-hint" role="status">{proxyPoolImportNotice}</div>}
             <div className="dialog-hint">保存后生效。已有任务保留绑定的 IP；网络失败达到重试上限时，会从可用 IP 中自动切换。</div>
             {proxyPoolError && <div className="dialog-error" role="alert"><CircleAlert size={15} />{proxyPoolError}</div>}
             <div className="dialog-footer">

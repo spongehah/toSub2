@@ -41,6 +41,43 @@ assert.equal(pool.snapshot()[2].error, "connection refused");
 assert.deepEqual(pool.availableUrls(), ["http://one.example/", "http://two.example/"]);
 await pool.stop();
 
+// Manual all-IP checks use the default five slots; a per-IP check leaves other entries untouched.
+const manualGates = [];
+const manualUrls = [];
+let manualActive = 0;
+let manualPeak = 0;
+const manualPool = new ProxyPool({ normalizeUrl, persist: async () => {}, checkProxy: async (url) => {
+  manualUrls.push(url);
+  manualActive += 1;
+  manualPeak = Math.max(manualPeak, manualActive);
+  const gate = deferred();
+  manualGates.push(gate);
+  await gate.promise;
+  manualActive -= 1;
+  return success;
+} });
+manualPool.replace(Array.from({ length: 7 }, (_, index) => ({ proxyUrl: `http://manual-${index}.example` })));
+const allManual = manualPool.check();
+assert.equal(manualUrls.length, 5, "manual detection must immediately start five concurrent IP checks");
+for (const gate of manualGates) gate.resolve();
+await new Promise((resolve) => setImmediate(resolve));
+assert.equal(manualUrls.length, 7, "remaining IPs must start when slots become available");
+for (const gate of manualGates) gate.resolve();
+await allManual;
+assert.equal(manualPeak, 5);
+assert.equal(new Set(manualUrls).size, 7);
+assert.ok(manualPool.snapshot().every((entry) => entry.status === "available" && entry.source === "manual"));
+const beforeSingle = manualPool.snapshot();
+manualUrls.length = 0;
+const selectedId = beforeSingle[2].id;
+const oneManual = manualPool.check([selectedId]);
+assert.deepEqual(manualUrls, [beforeSingle[2].proxyUrl]);
+assert.deepEqual(manualPool.snapshot().filter((entry) => entry.id !== selectedId), beforeSingle.filter((entry) => entry.id !== selectedId));
+manualGates.at(-1).resolve();
+await oneManual;
+assert.deepEqual(manualPool.snapshot().filter((entry) => entry.id !== selectedId), beforeSingle.filter((entry) => entry.id !== selectedId));
+await manualPool.stop();
+
 // A newer manual check wins even when an earlier automatic check finishes later.
 const oldResult = deferred();
 let calls = 0;
