@@ -128,6 +128,7 @@ function App() {
   });
   const [uploadNotice, setUploadNotice] = useState("");
   const [accountProxies, setAccountProxies] = useState([]);
+  const [proxyListExpanded, setProxyListExpanded] = useState(false);
   const [proxyPoolNextCheckAt, setProxyPoolNextCheckAt] = useState(null);
   const [proxyPoolOpen, setProxyPoolOpen] = useState(false);
   const [proxyPoolDraft, setProxyPoolDraft] = useState([]);
@@ -1277,8 +1278,8 @@ function App() {
           </a>
           {proxyPoolError && !proxyPoolOpen && <span className="proxy-pool-error" role="alert">{proxyPoolError}</span>}
           {accountProxies.length > 0 && (
-            <div className="proxy-pool-summary-list">
-              {accountProxies.map((proxy) => (
+            <div className="proxy-pool-summary-list" id="proxy-pool-summary-list">
+              {accountProxies.slice(0, proxyListExpanded ? undefined : 3).map((proxy) => (
                 <div key={proxy.id} className="proxy-pool-summary-item">
                   <ProxyPoolStatus status={proxy.status} checking={proxy.checking || proxyPoolCheckingIds.includes(proxy.id)} />
                   <span title={maskProxyUrl(proxy.proxyUrl)}>{maskProxyUrl(proxy.proxyUrl)}</span>
@@ -1290,6 +1291,12 @@ function App() {
                   <button type="button" className="selection-text-button" onClick={() => checkAccountProxy(proxy.proxyUrl)} disabled={proxyChecking}>指纹诊断</button>
                 </div>
               ))}
+              {accountProxies.length > 3 && (
+                <button type="button" className="selection-text-button proxy-pool-toggle" aria-expanded={proxyListExpanded} aria-controls="proxy-pool-summary-list" onClick={() => setProxyListExpanded((expanded) => !expanded)}>
+                  {proxyListExpanded ? <ChevronUp size={15} aria-hidden="true" /> : <ChevronDown size={15} aria-hidden="true" />}
+                  {proxyListExpanded ? "收起" : `展开全部（共 ${accountProxies.length} 个）`}
+                </button>
+              )}
               {proxyPoolNextCheckAt && <small className="proxy-pool-next-check">下次自动检测：{new Date(proxyPoolNextCheckAt).toLocaleString()}</small>}
             </div>
           )}
