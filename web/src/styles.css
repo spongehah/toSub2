@@ -950,9 +950,12 @@ body.job-selection-dragging { user-select: none; -webkit-user-select: none; }
 .proxy-pool-summary-item { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 12px; padding-top: 8px; border-top: 1px solid var(--line); font-size: 12px; min-width: 0; }
 .proxy-pool-summary-item > span:not(.proxy-pool-status) { overflow-wrap: anywhere; }
 .proxy-pool-summary-item small, .proxy-pool-next-check { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
-.proxy-pool-status { flex-shrink: 0; color: var(--muted); }
-.proxy-pool-status.available { color: var(--green-strong); }
-.proxy-pool-status.unavailable, .proxy-pool-error { color: var(--danger); }
+.proxy-pool-status { display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-width: 80px; padding: 4px 9px; flex-shrink: 0; color: var(--muted); background: var(--surface); border: 1px solid var(--line); border-radius: 999px; font-size: 12px; font-weight: 700; white-space: nowrap; }
+.proxy-pool-status svg { flex-shrink: 0; }
+.proxy-pool-status.available { color: var(--green-strong); background: var(--green-soft); border-color: currentColor; }
+.proxy-pool-status.unavailable { color: var(--danger); background: var(--danger-soft); border-color: currentColor; }
+.proxy-pool-status.checking { color: var(--blue); background: var(--blue-soft); border-color: currentColor; }
+.proxy-pool-error { color: var(--danger); }
 .proxy-pool-error { font-size: 12px; }
 .proxy-check-solver { margin: 2px 0 10px; }
 .proxy-check-progress {

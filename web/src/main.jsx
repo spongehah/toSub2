@@ -1280,7 +1280,7 @@ function App() {
             <div className="proxy-pool-summary-list">
               {accountProxies.map((proxy) => (
                 <div key={proxy.id} className="proxy-pool-summary-item">
-                  <span className={`proxy-pool-status ${proxy.status}`}>{proxy.checking || proxyPoolCheckingIds.includes(proxy.id) ? "检测中" : proxyPoolStatusLabel(proxy.status)}</span>
+                  <ProxyPoolStatus status={proxy.status} checking={proxy.checking || proxyPoolCheckingIds.includes(proxy.id)} />
                   <span title={maskProxyUrl(proxy.proxyUrl)}>{maskProxyUrl(proxy.proxyUrl)}</span>
                   <small>{proxy.exitIp ? `出口 ${proxy.exitIp}${proxy.exitLoc ? ` · ${proxy.exitLoc}` : ""}${proxy.exitColo ? ` · ${proxy.exitColo}` : ""}` : "尚无出口信息"}</small>
                   {proxy.error && <small className="proxy-pool-error">{proxy.error}</small>}
@@ -2022,7 +2022,7 @@ function App() {
                       <Globe2 size={15} aria-hidden="true" />
                       <input value={proxy.proxyUrl} onChange={(event) => setProxyPoolDraft((current) => current.map((item, position) => position === index ? { ...item, proxyUrl: event.target.value } : item))} placeholder="socks5h://用户名:密码@主机:端口" aria-label={`代理 IP ${index + 1}`} spellCheck="false" autoComplete="off" disabled={proxyPoolSaving} required />
                     </label>
-                    {saved && <span className={`proxy-pool-status ${saved.status}`} title={saved.error || (saved.exitIp ? `出口 IP：${saved.exitIp}` : "尚无出口信息")}>{saved.checking || proxyPoolCheckingIds.includes(proxy.id) ? "检测中" : proxyPoolStatusLabel(saved.status)}</span>}
+                    {saved && <ProxyPoolStatus status={saved.status} checking={saved.checking || proxyPoolCheckingIds.includes(proxy.id)} title={saved.error || (saved.exitIp ? `出口 IP：${saved.exitIp}` : "尚无出口信息")} />}
                     <button type="button" className="selection-text-button" onClick={() => checkProxyPool([proxy.id])} disabled={proxyPoolSaving || Boolean(proxyPoolCheckingIds.length) || !saved} title="仅检测此 IP；新增或修改地址后请先保存">
                       {proxyPoolCheckingIds.includes(proxy.id) ? "检测中" : "检测出口"}
                     </button>
@@ -2181,8 +2181,11 @@ function maskProxyUrl(value) {
   }
 }
 
-function proxyPoolStatusLabel(status) {
-  return status === "available" ? "可用" : status === "unavailable" ? "不可用" : "未检测";
+function ProxyPoolStatus({ status, checking = false, title }) {
+  const state = checking ? "checking" : status === "available" || status === "unavailable" ? status : "unknown";
+  const Icon = checking ? LoaderCircle : state === "available" ? Check : state === "unavailable" ? CircleAlert : Globe2;
+  const label = checking ? "检测中" : state === "available" ? "可用" : state === "unavailable" ? "不可用" : "未检测";
+  return <span className={`proxy-pool-status ${state}`} title={title}><Icon size={14} className={checking ? "spin" : undefined} aria-hidden="true" />{label}</span>;
 }
 
 function JobRow({ job, token, expanded, onToggleLogs, onError, selected, onSelectionStart, onSelectionEnter, onSelectionClick, selectionSupported, smsProviderAvailable, smsProvider, onUpload, onSub2Update, sub2apiUploadAvailable, sub2apiReloginConfigured, totpSetupAvailable, passwordAddAvailable, forceReloginAvailable }) {
