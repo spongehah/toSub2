@@ -3521,11 +3521,25 @@ async function listSub2ApiErrorAccounts(config) {
 }
 
 async function listSub2ApiMonitorAccounts(config, planMonitorWindows, now = Date.now()) {
-  // 开启限流检测并填写模型时拉取全部账号，供新账号模型受限判定使用；否则只拉取 error 账号
+  // 开启限流检测并填写模型时，串行拉取 error 与 model_rate_limited 账号并合并去重；否则只拉取 error 账号
   if (!config.rateLimitEnabled || !config.rateLimitModels.length) {
     return listSub2ApiErrorAccounts(config);
   }
-  const accounts = await listSub2ApiAccounts(config);
+  // 1. 先查 error，再查 model_rate_limited，避免并发打高 Sub2API 压力；任一查询失败直接抛出中止本轮巡检
+  const errorAccounts = await listSub2ApiAccounts(config, { status: "error" });
+  const rateLimitedAccounts = await listSub2ApiAccounts(config, { status: "model_rate_limited" });
+  // 2. 合并两次查询结果并按账号 ID 去重
+  const accounts = [];
+  const seen = new Set();
+  for (const account of [...errorAccounts, ...rateLimitedAccounts]) {
+    const accountId = Number(account?.id);
+    if (Number.isSafeInteger(accountId)) {
+      if (seen.has(accountId)) continue;
+      seen.add(accountId);
+    }
+    accounts.push(account);
+  }
+  // 3. 沿用原有状态及新账号限流判定逻辑
   return accounts.filter((account) => (
     String(account.status || "").toLowerCase() === "error"
     || isRecentModelRateLimitedAccount(account, config, planMonitorWindows, now)
