@@ -45,6 +45,7 @@ const MAIL_REQUEST_SETTINGS_KEY = "chatgpt-onboarding.mail-request-settings-v1";
 const SUB2API_UPLOAD_SETTINGS_KEY = "chatgpt-onboarding.sub2api-upload-settings-v1";
 const ACCOUNT_PROXY_STORAGE_KEY = "chatgpt-onboarding.account-proxy-v1";
 const PROXY_POOL_MIGRATED_STORAGE_KEY = "chatgpt-onboarding.proxy-pool-migrated-v1";
+const DEFAULT_SUB2API_MONITOR_INTERVAL_MINUTES = 5;
 const SMS_PROVIDER_EXTERNAL_LINKS = {
   luban: {
     href: "https://lubansms.com/",
@@ -124,7 +125,7 @@ function App() {
     nextCheckAt: null,
     lastError: null,
     lastResult: null,
-    intervalMinutes: 2,
+    intervalMinutes: DEFAULT_SUB2API_MONITOR_INTERVAL_MINUTES,
   });
   const [uploadNotice, setUploadNotice] = useState("");
   const [accountProxies, setAccountProxies] = useState([]);
@@ -324,6 +325,7 @@ function App() {
                   planMonitorWindows: data.planMonitorWindows,
                   planMonitorWindowSchedules: data.planMonitorWindowSchedules,
                   codexFingerprintMode: data.codexFingerprintMode,
+                  intervalMinutes: data.intervalMinutes,
                 })
               : current;
             return { ...merged, monitorEnabled: Boolean(data.enabled) };
@@ -422,7 +424,11 @@ function App() {
   }
 
   function openSub2ApiSettings() {
-    setSub2apiSettingsDraft({ ...sub2apiSettings, monitorEnabled: Boolean(sub2apiMonitorStatus.enabled) });
+    setSub2apiSettingsDraft({
+      ...sub2apiSettings,
+      monitorEnabled: Boolean(sub2apiMonitorStatus.enabled),
+      intervalMinutes: String(sub2apiMonitorStatus.intervalMinutes || sub2apiSettings.intervalMinutes || DEFAULT_SUB2API_MONITOR_INTERVAL_MINUTES),
+    });
     setSub2apiSettingsError("");
     setSub2apiSettingsOpen(true);
   }
@@ -466,10 +472,19 @@ function App() {
         return;
       }
     }
+    // 校验后台自动巡检间隔（分钟），留空则恢复默认 5 分钟
+    const rawIntervalMinutes = String(sub2apiSettingsDraft.intervalMinutes ?? "").trim();
+    const intervalMinutesText = rawIntervalMinutes || String(DEFAULT_SUB2API_MONITOR_INTERVAL_MINUTES);
+    const intervalMinutes = Number(intervalMinutesText);
+    if (!/^\d+$/.test(intervalMinutesText) || !Number.isSafeInteger(intervalMinutes) || intervalMinutes < 1 || intervalMinutes > 1440) {
+      setSub2apiSettingsError("自动巡检间隔必须是 1 到 1440 之间的整数（分钟）");
+      return;
+    }
     const nextSettings = {
       ...readSub2ApiSettings(sub2apiSettingsDraft),
       baseUrl: baseUrl.replace(/\/+$/, ""),
       adminApiKey,
+      intervalMinutes: String(intervalMinutes),
     };
     setSub2apiSettingsSaving(true);
     try {
@@ -1756,17 +1771,31 @@ function App() {
                 />
               </label>
               {features.sub2apiMonitor && (
-                <label className="settings-field wide-settings-field sub2api-monitor-toggle">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(sub2apiSettingsDraft.monitorEnabled)}
-                    onChange={(event) => setSub2apiSettingsDraft((current) => ({ ...current, monitorEnabled: event.target.checked }))}
-                  />
-                  <span>
-                    <strong>每 {sub2apiMonitorStatus.intervalMinutes || 2} 分钟监控异常账号</strong>
-                    <small>只自动处理上次完整登录未人工输入密码、邮箱码或登录 2FA 的任务</small>
-                  </span>
-                </label>
+                <>
+                  <label className="settings-field wide-settings-field sub2api-monitor-toggle">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(sub2apiSettingsDraft.monitorEnabled)}
+                      onChange={(event) => setSub2apiSettingsDraft((current) => ({ ...current, monitorEnabled: event.target.checked }))}
+                    />
+                    <span>
+                      <strong>每 {String(sub2apiSettingsDraft.intervalMinutes ?? "").trim() || sub2apiMonitorStatus.intervalMinutes || DEFAULT_SUB2API_MONITOR_INTERVAL_MINUTES} 分钟监控异常账号</strong>
+                      <small>只自动处理上次完整登录未人工输入密码、邮箱码或登录 2FA 的任务</small>
+                    </span>
+                  </label>
+                  <label className="settings-field wide-settings-field">
+                    <span>后台自动巡检间隔（分钟）</span>
+                    <input
+                      type="number"
+                      min="1"
+                      max="1440"
+                      step="1"
+                      value={sub2apiSettingsDraft.intervalMinutes}
+                      onChange={(event) => setSub2apiSettingsDraft((current) => ({ ...current, intervalMinutes: event.target.value }))}
+                      placeholder={`默认 ${DEFAULT_SUB2API_MONITOR_INTERVAL_MINUTES} 分钟，保存后实时生效`}
+                    />
+                  </label>
+                </>
               )}
               <label className="settings-field wide-settings-field">
                 <span>管理员 API Key</span>
@@ -3003,6 +3032,7 @@ function normalizeSub2ApiSettings(value) {
       ? [stored.groupId]
       : [];
   const rawProxyId = String(stored.proxyId ?? "").trim();
+  const rawIntervalMinutes = String(stored.intervalMinutes ?? "").trim();
   return {
     baseUrl: String(stored.baseUrl || ""),
     adminApiKey: String(stored.adminApiKey || ""),
@@ -3022,6 +3052,9 @@ function normalizeSub2ApiSettings(value) {
       ? stored.codexFingerprintMode
       : "session",
     monitorEnabled: stored.monitorEnabled === true,
+    intervalMinutes: /^\d+$/.test(rawIntervalMinutes) && Number(rawIntervalMinutes) >= 1 && Number(rawIntervalMinutes) <= 1440
+      ? rawIntervalMinutes
+      : String(DEFAULT_SUB2API_MONITOR_INTERVAL_MINUTES),
   };
 }
 

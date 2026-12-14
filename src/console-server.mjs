@@ -38,7 +38,10 @@ const LOGIN_CHECKPOINT_FILENAME = "login-checkpoint.json";
 const TOTP_SETUP_RESULT_FILENAME = "totp-setup-result.json";
 const PASSWORD_ADD_RESULT_FILENAME = "password-add-result.json";
 const SUB2API_MONITOR_FILENAME = "sub2api-monitor.json";
-const SUB2API_MONITOR_INTERVAL_MS = readDurationEnv("SUB2API_MONITOR_INTERVAL_MS", 2 * 60_000, 1_000);
+const DEFAULT_SUB2API_MONITOR_INTERVAL_MINUTES = 5;
+const MIN_SUB2API_MONITOR_INTERVAL_MINUTES = 1;
+const MAX_SUB2API_MONITOR_INTERVAL_MINUTES = 1440;
+const SUB2API_MONITOR_INTERVAL_MS = readDurationEnv("SUB2API_MONITOR_INTERVAL_MS", DEFAULT_SUB2API_MONITOR_INTERVAL_MINUTES * 60_000, 1_000);
 const SUB2API_AUTO_REPAIR_COOLDOWN_MS = readDurationEnv("SUB2API_AUTO_REPAIR_COOLDOWN_MS", 5 * 60_000, 0);
 const MAIL_POLL_INTERVAL_MS = 2_500;
 const MAIL_POLL_TIMEOUT_MS = 10 * 60_000;
@@ -2799,7 +2802,9 @@ function normalizeSub2ApiConfig(value) {
   if (!["off", "device", "session", "full"].includes(codexFingerprintMode)) {
     throw httpError(400, "Codex 指纹收敛模式无效");
   }
-  return { baseUrl, adminApiKey, groupIds, proxyId, concurrency, loadFactor, priority, modelWhitelist, rateLimitModels, rateLimitEnabled, planMonitorWindows, planMonitorWindowSchedules, codexFingerprintMode };
+  // 解析自定义巡检间隔（分钟），留空时回退到默认配置
+  const intervalMinutes = parseOptionalSub2ApiInteger(config.intervalMinutes, "自动巡检间隔（分钟）", MIN_SUB2API_MONITOR_INTERVAL_MINUTES, MAX_SUB2API_MONITOR_INTERVAL_MINUTES);
+  return { baseUrl, adminApiKey, groupIds, proxyId, concurrency, loadFactor, priority, modelWhitelist, rateLimitModels, rateLimitEnabled, planMonitorWindows, planMonitorWindowSchedules, codexFingerprintMode, intervalMinutes };
 }
 
 function parseSub2ApiRateLimitEnabled(config) {
@@ -3209,6 +3214,7 @@ async function persistSub2ApiMonitorConfiguration() {
       planMonitorWindows: sub2ApiMonitorConfig.planMonitorWindows,
       planMonitorWindowSchedules: sub2ApiMonitorConfig.planMonitorWindowSchedules,
       codexFingerprintMode: sub2ApiMonitorConfig.codexFingerprintMode,
+      intervalMinutes: sub2ApiMonitorConfig.intervalMinutes,
     },
     state: {
       lastCheckAt: sub2ApiMonitorState.lastCheckAt,
@@ -3220,6 +3226,16 @@ async function persistSub2ApiMonitorConfiguration() {
   const tempPath = `${SUB2API_MONITOR_PATH}.${process.pid}.${crypto.randomUUID()}.tmp`;
   await fsPromises.writeFile(tempPath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
   await fsPromises.rename(tempPath, SUB2API_MONITOR_PATH);
+}
+
+function effectiveSub2ApiMonitorIntervalMs() {
+  // 优先使用前台自定义的巡检间隔（分钟），未配置时回退到环境变量或默认 5 分钟
+  if (Number.isSafeInteger(sub2ApiMonitorConfig?.intervalMinutes) && sub2ApiMonitorConfig.intervalMinutes >= MIN_SUB2API_MONITOR_INTERVAL_MINUTES) {
+    return sub2ApiMonitorConfig.intervalMinutes * 60_000;
+  }
+  return Number.isFinite(SUB2API_MONITOR_INTERVAL_MS) && SUB2API_MONITOR_INTERVAL_MS >= 1_000
+    ? SUB2API_MONITOR_INTERVAL_MS
+    : DEFAULT_SUB2API_MONITOR_INTERVAL_MINUTES * 60_000;
 }
 
 function publicSub2ApiMonitorState() {
@@ -3239,7 +3255,7 @@ function publicSub2ApiMonitorState() {
     planMonitorWindows: sub2ApiMonitorConfig?.planMonitorWindows || {},
     planMonitorWindowSchedules: sub2ApiMonitorConfig?.planMonitorWindowSchedules || [],
     codexFingerprintMode: sub2ApiMonitorConfig?.codexFingerprintMode || "session",
-    intervalMinutes: Math.max(1, Math.round(SUB2API_MONITOR_INTERVAL_MS / 60_000)),
+    intervalMinutes: sub2ApiMonitorConfig?.intervalMinutes ?? Math.max(1, Math.round(effectiveSub2ApiMonitorIntervalMs() / 60_000)),
     cooldownMinutes: Math.max(1, Math.round(SUB2API_AUTO_REPAIR_COOLDOWN_MS / 60_000)),
     running: sub2ApiMonitorState.running,
     lastCheckAt: sub2ApiMonitorState.lastCheckAt,
@@ -3256,9 +3272,7 @@ function scheduleSub2ApiMonitor() {
   }
   sub2ApiMonitorState.nextCheckAt = null;
   if (!sub2ApiMonitorConfig?.enabled || shuttingDown) return;
-  const interval = Number.isFinite(SUB2API_MONITOR_INTERVAL_MS) && SUB2API_MONITOR_INTERVAL_MS >= 1_000
-    ? SUB2API_MONITOR_INTERVAL_MS
-    : 2 * 60_000;
+  const interval = effectiveSub2ApiMonitorIntervalMs();
   sub2ApiMonitorState.nextCheckAt = new Date(Date.now() + interval).toISOString();
   sub2ApiMonitorTimer = setInterval(() => {
     sub2ApiMonitorState.nextCheckAt = new Date(Date.now() + interval).toISOString();
