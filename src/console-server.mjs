@@ -91,6 +91,7 @@ const CONSOLE_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const consolePassword = readConsolePassword(process.argv, process.env);
 const consoleSessions = new Map();
 const jobs = new Map();
+const latestJobByEmail = new Map();
 // 已删除任务的 ID 墓碑：防止运行中子进程回写输出文件后，目录同步把任务重新导入
 const deletedJobIds = new Set();
 const customSmsPoolPositions = new Map();
@@ -968,7 +969,7 @@ async function startJob(email, credentials = {}, proxyUrl = null, { registerOnly
     ...newSmsState(),
   };
   if (!registerOnly) beginAuthorizationAutomationAttempt(job, "initial");
-  jobs.set(id, job);
+  registerJob(job);
   await saveJobMetadata(job);
   if (!registerOnly) scheduleQueuedJobs();
   return job;
@@ -3402,7 +3403,9 @@ function createSub2ApiAutoRepairOperation(config, accounts) {
 
 async function retryPendingSub2ApiUploads(config, summary) {
   const backend = monitorBackendIdentity(config);
-  for (const candidate of listUniqueJobs()) {
+  // 仅为待重传的最新任务加锁，拿到锁后再复核当前任务和待重传状态。
+  const candidates = listUniqueJobs((job) => job.autoRepairPendingAccountIds?.length);
+  for (const candidate of candidates) {
     await withEmailJobLock(candidate.email, async () => {
       const job = findJobByEmail(candidate.email);
       const pendingIds = [...new Set(job?.autoRepairPendingAccountIds || [])]
@@ -4409,19 +4412,23 @@ function uniqueByJson(items) {
   });
 }
 
-function listUniqueJobs() {
-  const seen = new Set();
-  return [...jobs.values()].sort(sortNewestFirst).filter((job) => {
-    const key = job.email.toLowerCase();
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
+function registerJob(job) {
+  jobs.set(job.id, job);
+  const key = job.email.toLowerCase();
+  const latest = latestJobByEmail.get(key);
+  // 恢复任务的顺序不固定，创建时间相同时沿用原稳定排序中先加入的任务。
+  if (!latest || sortNewestFirst(job, latest) < 0) latestJobByEmail.set(key, job);
+}
+
+function listUniqueJobs(filter) {
+  return [...jobs.values()]
+    .filter((job) => (!filter || filter(job)) && findJobByEmail(job.email) === job)
+    .sort(sortNewestFirst);
 }
 
 function findJobByEmail(email) {
   const key = String(email || "").toLowerCase();
-  return listUniqueJobs().find((job) => job.email.toLowerCase() === key) || null;
+  return latestJobByEmail.get(key) || null;
 }
 
 async function withEmailJobLock(email, operation) {
@@ -4464,6 +4471,7 @@ async function deleteJobsByEmail(email) {
     directories.add(path.dirname(job.outputPath));
     jobs.delete(job.id);
   });
+  latestJobByEmail.delete(email);
   await Promise.allSettled(matching.map((job) => job.metadataWritePromise).filter(Boolean));
   await Promise.all([
     ...[...directories].map((directory) => fsPromises.rm(directory, { recursive: true, force: true })),
@@ -4499,7 +4507,7 @@ function setRestoredJob(id, job) {
     operation.error = job.lastError || "服务重启时操作尚未完成，远端更新可由后续巡检重传";
     operation.completedAt = new Date().toISOString();
   }
-  jobs.set(id, job);
+  registerJob(job);
 }
 
 async function syncCompletedOutputs(force = false) {

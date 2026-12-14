@@ -1009,6 +1009,19 @@ try {
   assert.equal(remoteErrorAccounts[0].status, "active", "the mock simulates clear-error partially restoring status before failing");
   assert.equal(scheduledRemoteAccounts.has(91), false, "scheduling must remain disabled until error cleanup succeeds");
 
+  // Restore an older pending job last. Only the newest job for this email may retry.
+  const currentDir = path.join(outputRoot, monitorJob.id);
+  const olderDir = path.join(outputRoot, "older-pending-job");
+  const pendingMeta = JSON.parse(await fs.readFile(path.join(currentDir, "job-meta.json"), "utf8"));
+  assert.deepEqual(pendingMeta.auto_repair_pending_account_ids, [91]);
+  await fs.mkdir(olderDir);
+  await fs.copyFile(path.join(currentDir, "sub2api-import-oauth.json"), path.join(olderDir, "sub2api-import-oauth.json"));
+  await fs.writeFile(path.join(olderDir, "job-meta.json"), JSON.stringify({
+    ...pendingMeta,
+    email: monitorJob.email.toUpperCase(),
+    created_at: "2000-01-01T00:00:00.000Z",
+  }));
+
   const pendingRetryResponse = await fetch(`${baseUrl}/api/sub2api/monitor/check`, {
     method: "POST",
     headers,
@@ -1103,7 +1116,9 @@ try {
   });
   const registeredMonitorText = await registeredMonitorResponse.text();
   assert.equal(registeredMonitorResponse.status, 200, registeredMonitorText);
-  assert.equal(JSON.parse(registeredMonitorText).result.started, 1, "已登记账号应触发首次自动登录");
+  const registeredResult = JSON.parse(registeredMonitorText).result;
+  assert.equal(registeredResult.started, 1, "已登记账号应触发首次自动登录");
+  assert.equal(registeredResult.updated, 0, "an older pending job must stay hidden once the newest job has no pending IDs");
   const registeredRepaired = await waitForJob(
     headers,
     registeredJob.id,
