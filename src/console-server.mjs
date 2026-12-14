@@ -104,6 +104,7 @@ let shutdownPromise = null;
 let sub2ApiMonitorConfig = null;
 let sub2ApiMonitorTimer = null;
 let sub2ApiMonitorPromise = null;
+let sub2ApiMonitorRun = 0;
 let mailRequestConfig = { method: "GET", url: null, headers: {} };
 const consoleSettings = {
   accountProxyUrl: "",
@@ -3286,7 +3287,10 @@ function scheduleSub2ApiMonitor() {
 
 async function runSub2ApiMonitor(trigger = "scheduled") {
   if (!sub2ApiMonitorConfig?.enabled) throw httpError(409, "Sub2API 号池监控未启用");
-  if (sub2ApiMonitorPromise) return sub2ApiMonitorPromise;
+  if (sub2ApiMonitorPromise) {
+    console.log(`[monitor] run=${sub2ApiMonitorRun} trigger=${trigger} stage=join`);
+    return sub2ApiMonitorPromise;
+  }
   const config = { ...sub2ApiMonitorConfig, groupIds: [...sub2ApiMonitorConfig.groupIds] };
   // 一轮内统一使用开始时的北京时间和账号年龄，避免跨时段或远端分页导致窗口不一致。
   const monitorNow = Date.now();
@@ -3294,6 +3298,19 @@ async function runSub2ApiMonitor(trigger = "scheduled") {
   sub2ApiMonitorPromise = (async () => {
     sub2ApiMonitorState.running = true;
     sub2ApiMonitorState.lastError = null;
+    // 每轮只记录阶段、计数和耗时，不输出邮箱、凭据、请求地址或远端响应。
+    const run = ++sub2ApiMonitorRun;
+    const startedAt = performance.now();
+    const log = (stage, fields) => console.log(`[monitor] run=${run} trigger=${trigger} stage=${stage} ${fields}`);
+    let phase = "sync";
+    let phaseStart = startedAt;
+    const advance = (next, fields) => {
+      const now = performance.now();
+      log(phase, `ms=${Math.round(now - phaseStart)} ${fields} next=${next}`);
+      phase = next;
+      phaseStart = now;
+    };
+    log("start", `at=${new Date(monitorNow).toISOString()} groups=${config.groupIds.length} next=sync`);
     const summary = {
       trigger,
       checked: 0,
@@ -3311,10 +3328,13 @@ async function runSub2ApiMonitor(trigger = "scheduled") {
     };
     try {
       await syncCompletedOutputs(true);
-      await retryPendingSub2ApiUploads(config, summary);
+      advance("retry", `jobs=${jobs.size} unique=${latestJobByEmail.size}`);
+      const pending = await retryPendingSub2ApiUploads(config, summary);
+      advance("list", `candidates=${pending} updated=${summary.updated}`);
       if (shuttingDown) throw httpError(503, "服务正在关闭，已停止号池巡检");
-      const remoteAccounts = await listSub2ApiMonitorAccounts(config, planMonitorWindows, monitorNow);
+      const remoteAccounts = await listSub2ApiMonitorAccounts(config, planMonitorWindows, monitorNow, log);
       summary.checked = remoteAccounts.length;
+      advance("filter", `checked=${summary.checked}`);
       const grouped = new Map();
       for (const account of remoteAccounts) {
         if (!isSub2ApiAccountInMonitoredGroups(account, config.groupIds)) {
@@ -3334,9 +3354,16 @@ async function runSub2ApiMonitor(trigger = "scheduled") {
         grouped.get(email).push(account);
       }
 
+      advance("match", `emails=${grouped.size} outsideGroups=${summary.outsideGroups} outsideWindow=${summary.outsideWindow}`);
+      // 累计各个邮箱的串行等待，避免为每个账号单独写日志。
+      let lockMs = 0, lookupMs = 0, credentialsMs = 0, enqueueMs = 0, metadataMs = 0;
       for (const [email, accounts] of grouped) {
+        const lockStart = performance.now();
         await withEmailJobLock(email, async () => {
+          const lookupStart = performance.now();
+          lockMs += lookupStart - lockStart;
           const job = findJobByEmail(email);
+          lookupMs += performance.now() - lookupStart;
           if (!job) {
             summary.missingTask += accounts.length;
             return;
@@ -3354,7 +3381,9 @@ async function runSub2ApiMonitor(trigger = "scheduled") {
             summary.cooldown += accounts.length;
             return;
           }
+          const credentialsStart = performance.now();
           await reloadMissingJobCredentials(job);
+          credentialsMs += performance.now() - credentialsStart;
           const eligibility = getAutoRepairEligibility(job);
           if (!eligibility.eligible) {
             summary.ineligible += accounts.length;
@@ -3362,18 +3391,27 @@ async function runSub2ApiMonitor(trigger = "scheduled") {
           }
 
           const operation = createSub2ApiAutoRepairOperation(config, accounts);
+          const enqueueStart = performance.now();
           await forceReloginJob(job, {}, { autoRepair: operation });
+          enqueueMs += performance.now() - enqueueStart;
           appendJobLog(job, `[monitor] Sub2API 号池发现 ${accounts.length} 条需要重新登录的账号记录，已自动加入重新登录并授权队列。\n`);
+          const metadataStart = performance.now();
           await saveJobMetadata(job);
+          metadataMs += performance.now() - metadataStart;
           summary.started += accounts.length;
         });
       }
 
+      advance("persist", `matched=${summary.matched} started=${summary.started} missing=${summary.missingTask}`
+        + ` lockMs=${Math.round(lockMs)} lookupMs=${Math.round(lookupMs)} credentialsMs=${Math.round(credentialsMs)}`
+        + ` enqueueMs=${Math.round(enqueueMs)} metadataMs=${Math.round(metadataMs)}`);
       sub2ApiMonitorState.lastCheckAt = new Date().toISOString();
       sub2ApiMonitorState.lastResult = summary;
       await persistSub2ApiMonitorConfiguration();
+      log("done", `persistMs=${Math.round(performance.now() - phaseStart)} totalMs=${Math.round(performance.now() - startedAt)}`);
       return summary;
     } catch (error) {
+      log("failed", `phase=${phase} status=${error?.remoteStatus || error?.status || 0} ms=${Math.round(performance.now() - phaseStart)} totalMs=${Math.round(performance.now() - startedAt)}`);
       sub2ApiMonitorState.lastCheckAt = new Date().toISOString();
       sub2ApiMonitorState.lastError = String(error?.message || error).slice(0, 500);
       await persistSub2ApiMonitorConfiguration().catch(() => {});
@@ -3463,6 +3501,7 @@ async function retryPendingSub2ApiUploads(config, summary) {
       if (await finishSub2ApiAutoRepairSuccess(job)) summary.updated += accounts.length;
     });
   }
+  return candidates.length;
 }
 
 async function getSub2ApiAccount(config, accountId) {
@@ -3479,7 +3518,7 @@ async function getSub2ApiAccount(config, accountId) {
   }
 }
 
-async function listSub2ApiAccounts(config, { status = "" } = {}) {
+async function listSub2ApiAccounts(config, { status = "", log } = {}) {
   // 勾选了号池时按每个分组分别查询（接口只支持单个 group 参数），未勾选时读取全部 openai 账号
   const groupIds = config.groupIds.length ? config.groupIds : [null];
   const accounts = [];
@@ -3496,7 +3535,11 @@ async function listSub2ApiAccounts(config, { status = "" } = {}) {
       });
       if (status) query.set("status", status);
       if (groupId !== null) query.set("group", String(groupId));
+      const pageInfo = `status=${status} group=${groupId ?? "all"} page=${page}`;
+      log?.("page-start", pageInfo);
+      const requestStart = performance.now();
       const payload = await requestSub2Api(config, `/api/v1/admin/accounts?${query}`);
+      const requestMs = Math.round(performance.now() - requestStart);
       const data = payload?.data && typeof payload.data === "object" ? payload.data : payload;
       const items = Array.isArray(data?.items) ? data.items : Array.isArray(data) ? data : [];
       for (const account of items) {
@@ -3512,25 +3555,26 @@ async function listSub2ApiAccounts(config, { status = "" } = {}) {
       pages = Number.isSafeInteger(reportedPages) && reportedPages > 0
         ? reportedPages
         : items.length >= pageSize ? page + 1 : page;
+      log?.("page", `${pageInfo} pages=${pages} items=${items.length} ms=${requestMs}`);
       page += 1;
     } while (page <= pages && page <= 1_000);
   }
   return accounts;
 }
 
-async function listSub2ApiErrorAccounts(config) {
-  const accounts = await listSub2ApiAccounts(config, { status: "error" });
+async function listSub2ApiErrorAccounts(config, log) {
+  const accounts = await listSub2ApiAccounts(config, { status: "error", log });
   return accounts.filter((account) => String(account.status || "error") === "error");
 }
 
-async function listSub2ApiMonitorAccounts(config, planMonitorWindows, now = Date.now()) {
+async function listSub2ApiMonitorAccounts(config, planMonitorWindows, now = Date.now(), log) {
   // 开启限流检测并填写模型时，串行拉取 error 与 model_rate_limited 账号并合并去重；否则只拉取 error 账号
   if (!config.rateLimitEnabled || !config.rateLimitModels.length) {
-    return listSub2ApiErrorAccounts(config);
+    return listSub2ApiErrorAccounts(config, log);
   }
   // 1. 先查 error，再查 model_rate_limited，避免并发打高 Sub2API 压力；任一查询失败直接抛出中止本轮巡检
-  const errorAccounts = await listSub2ApiAccounts(config, { status: "error" });
-  const rateLimitedAccounts = await listSub2ApiAccounts(config, { status: "model_rate_limited" });
+  const errorAccounts = await listSub2ApiAccounts(config, { status: "error", log });
+  const rateLimitedAccounts = await listSub2ApiAccounts(config, { status: "model_rate_limited", log });
   // 2. 合并两次查询结果并按账号 ID 去重
   const accounts = [];
   const seen = new Set();

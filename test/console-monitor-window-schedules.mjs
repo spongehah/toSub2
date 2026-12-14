@@ -31,6 +31,7 @@ const sub2api = http.createServer(async (req, res) => {
     if (advanceClockOnFetch !== null) {
       await setClock(advanceClockOnFetch);
       advanceClockOnFetch = null;
+      await delay(80);
     }
     send(res, 200, { data: { items: remoteAccounts, pages: 1, total: remoteAccounts.length } });
   } catch (error) {
@@ -140,10 +141,24 @@ try {
   await setClock(roundStart);
   remoteAccounts = [account(1, "pro", roundStart - 2 * 3_600_000), account(2, "pro", roundStart - 3_600_000)];
   advanceClockOnFetch = "2026-11-25T20:00:01+08:00";
+  logs = "";
   const crossing = await api("/api/sub2api/monitor/check", "POST");
   assert.equal(crossing.status, 200, JSON.stringify(crossing.body));
   assert.equal(crossing.body.result.outsideWindow, 1, "the round keeps its daytime policy");
   assert.equal(crossing.body.result.missingTask, 1, "the age boundary uses the same captured time");
+
+  // Server output may arrive after the HTTP response. Check the slow page and its round together.
+  const deadline = Date.now() + 2_000;
+  while (!/stage=done .*totalMs=\d+.*\n/.test(logs) && Date.now() < deadline) await delay(10);
+  const monitorLogs = logs.split("\n").filter((line) => line.startsWith("[monitor]")).join("\n");
+  const page = monitorLogs.match(/run=(\S+) trigger=manual stage=page status=error .*page=1 pages=1 items=2 ms=(\d+)/);
+  const done = monitorLogs.match(/run=(\S+) trigger=manual stage=done .*totalMs=(\d+)/);
+  assert.ok(page && done, "expected page and completion timings for the manual check");
+  assert.equal(page[1], done[1]);
+  assert.ok(Number(page[2]) >= 60, "page timing must include the simulated response delay");
+  assert.ok(Number(done[2]) >= Number(page[2]), "round timing must include the page request");
+  assert.doesNotMatch(monitorLogs, /test-admin-key|@example\.com/);
+  assert.ok(!monitorLogs.includes(apiKey), "monitor logs must omit the console API key");
   console.log("console monitor window schedule tests passed");
 } catch (error) {
   error.message = `${error.message}\nConsole output:\n${logs}`;
