@@ -47,6 +47,15 @@ const sub2api = http.createServer(async (req, res) => {
     const body = text ? JSON.parse(text) : null;
     requests.push({ method: req.method, pathname: url.pathname, query: Object.fromEntries(url.searchParams), body });
     if (req.headers["x-api-key"] !== "test-admin-key") return send(res, 401, { message: "invalid admin key" });
+    if (req.method === "GET" && url.pathname === "/api/v1/admin/proxies") {
+      // Simulate a small server-side page cap. The bound proxy is on the second page.
+      const page = Number(url.searchParams.get("page"));
+      const proxy = { id: page, protocol: "socks5h", host: "saved-proxy.example", port: 6000, username: "remote", password: "p@ss", status: "active" };
+      return send(res, 200, { data: { items: [proxy], total: 2, page, page_size: 1, pages: 2 } });
+    }
+    if (req.method === "GET" && url.pathname === "/api/v1/admin/proxies/3") {
+      return send(res, 200, { data: { id: 3, protocol: "socks5h", host: "new-proxy.example", port: 7000, status: "active" } });
+    }
     if (req.method === "GET" && url.pathname === "/api/v1/admin/accounts") {
       const email = url.searchParams.get("search");
       if (email === "lookup-error@example.com") return send(res, 503, { message: "lookup unavailable" });
@@ -708,23 +717,52 @@ async function testProxyFallback(config) {
 
   await setGlobalProxy(currentProxy);
 
-  // The monitor uses the same fallback for each account in a batch.
-  const batch = await Promise.all(["batch-one", "batch-two"].map((name) => prepare(name)));
+  // The mock rejects both ports on saved-proxy.example, then accepts the pool proxy.
+  const remoteProxy = "socks5h://remote:p%40ss@saved-proxy.example:6000";
+  const newProxy = "socks5h://new-proxy.example:7000";
+  const batch = await Promise.all(["batch-one", "batch-two", "new-one", "new-two"].map((name) => prepare(name)));
+  await fs.writeFile(batch[1].controlPath, JSON.stringify({ writeCheckpoint: true }));
+  remoteAccounts.get(batch[1].id).proxy_id = 2;
+  remoteAccounts.get(batch[2].id).proxy_id = 3;
+  remoteAccounts.get(batch[3].id).proxy_id = 3;
+  const expected = [
+    [...Array(4).fill(savedProxy), currentProxy],
+    [...Array(4).fill(remoteProxy), ...Array(4).fill(savedProxy), currentProxy],
+    [newProxy],
+    [newProxy],
+  ];
   monitorAccountIds = new Set(batch.map((account) => account.id));
+  requests.length = 0;
   const enabled = await api("/api/sub2api/monitor", "POST", { enabled: true, config });
   assert.equal(enabled.status, 200);
+  await waitFor(() => requests.some((request) => request.pathname === "/api/v1/admin/proxies" && request.query.page === "2"));
   const checked = await api("/api/sub2api/monitor/check", "POST", {});
   assert.equal(checked.status, 200, JSON.stringify(checked.body));
-  assert.equal(checked.body.result.started, 2, JSON.stringify(checked.body.result));
-  for (const account of batch) {
+  assert.equal(checked.body.result.started, batch.length, JSON.stringify(checked.body.result));
+  for (const [index, account] of batch.entries()) {
     await waitFor(async () => remoteAccounts.get(account.id).status === "active");
     await waitForStatus(account.email, (value) => value.status === "completed" && value.attempt === 2);
-    assert.deepEqual((await attempts(account)).map((value) => value.proxy), [...Array(4).fill(savedProxy), currentProxy]);
+    const trace = await attempts(account);
+    assert.deepEqual(trace.map((value) => value.proxy), expected[index]);
+    if (index === 1) {
+      assert.equal(trace[4].checkpointExists, false, "local proxy must not inherit the remote proxy checkpoint");
+      assert.equal(trace[8].checkpointExists, false, "pool proxy must not inherit the local proxy checkpoint");
+    }
     assert.equal(remoteAccounts.get(account.id).status, "active");
   }
+  const proxyRequests = requests.filter((request) => request.pathname.startsWith("/api/v1/admin/proxies"));
+  assert.deepEqual(proxyRequests.map((request) => request.query.page || request.pathname), ["1", "2", "/api/v1/admin/proxies/3"]);
   monitorAccountIds.clear();
   await api("/api/sub2api/monitor", "POST", { enabled: false, config });
   await setGlobalProxy("");
+
+  // A successful monitor login must not persist the remote proxy as the local binding.
+  await stopConsole();
+  await startConsole();
+  const original = batch[2];
+  await fs.writeFile(original.controlPath, JSON.stringify({ failSaved: false }));
+  await relogin(original, true);
+  assert.deepEqual((await attempts(original)).map((value) => value.proxy), [newProxy, savedProxy]);
 }
 
 async function createCompleted(email, options = {}) {
