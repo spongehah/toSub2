@@ -7,13 +7,15 @@ export class Sub2ApiProxyCache {
     this.request = request;
     this.normalizeUrl = normalizeUrl;
     this.entries = new Map();
+    this.pending = new Map();
     this.timer = setInterval(() => this.refresh(), REFRESH_INTERVAL_MS);
     this.timer.unref();
     this.refresh();
   }
 
   matches(config) {
-    return config.baseUrl === this.config.baseUrl && config.adminApiKey === this.config.adminApiKey;
+    return config.baseUrl === this.config.baseUrl && config.adminApiKey === this.config.adminApiKey
+      && config.enabled === this.config.enabled;
   }
 
   stop() {
@@ -24,6 +26,11 @@ export class Sub2ApiProxyCache {
 
   refresh() {
     if (this.refreshing || !this.timer) return;
+    // 未开启全局巡检时，单账号巡检按 ID 补查，定时只清理缓存。
+    if (!this.config.enabled) {
+      this.entries.clear();
+      return;
+    }
     this.refreshing = this.loadAll().catch(() => {
       if (this.timer) console.warn("[warn] Sub2API 代理列表刷新失败，保留已有缓存。");
     }).finally(() => { this.refreshing = null; });
@@ -48,6 +55,17 @@ export class Sub2ApiProxyCache {
     if (this.timer) this.entries = entries;
   }
 
+  async loadOne(id) {
+    try {
+      // search 仅按名称模糊匹配，账号提供的是 ID，直接查询单条详情。
+      const payload = await this.request(this.config, `/api/v1/admin/proxies/${id}`);
+      const proxy = payload?.data ?? payload;
+      if (this.timer && Number(proxy?.id) === id) this.entries.set(id, proxy);
+    } catch {
+      if (this.timer) console.warn("[warn] Sub2API 绑定代理查询失败，跳过该代理。");
+    }
+  }
+
   async resolve(accounts) {
     // 同一邮箱只重登一次，按巡检返回的顺序选择首个可用绑定。
     const ids = new Set(accounts.map((account) => Number(account.proxy_id ?? account.proxy?.id)));
@@ -56,19 +74,15 @@ export class Sub2ApiProxyCache {
       if (!this.entries.has(id) && this.refreshing) await this.refreshing;
       if (!this.timer) return null;
       if (!this.entries.has(id)) {
-        try {
-          // search 仅按名称模糊匹配，账号提供的是 ID，直接查询单条详情。
-          const payload = await this.request(this.config, `/api/v1/admin/proxies/${id}`);
-          const proxy = payload?.data ?? payload;
-          if (!this.timer || Number(proxy?.id) !== id) continue;
-          this.entries.set(id, proxy);
-        } catch {
-          if (this.timer) console.warn("[warn] Sub2API 绑定代理查询失败，跳过该代理。");
-          continue;
+        // 并发单账号巡检可能共用同一个新代理。
+        if (!this.pending.has(id)) {
+          this.pending.set(id, this.loadOne(id).finally(() => this.pending.delete(id)));
         }
+        await this.pending.get(id);
+        if (!this.entries.has(id)) continue;
       }
       const url = this.proxyUrl(this.entries.get(id));
-      if (url) return url;
+      if (url) return { id, url };
     }
     return null;
   }

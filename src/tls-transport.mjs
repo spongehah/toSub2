@@ -589,19 +589,8 @@ function delay(ms) {
 }
 
 function maskSession(proxyUrl) {
-  try {
-    const parsed = new URL(proxyUrl);
-    const username = decodeURIComponent(parsed.username);
-    const password = decodeURIComponent(parsed.password);
-    const source = /(^|-)sid-[A-Za-z0-9]+(?=-|$)/.test(username) ? username : password;
-    const fingerprint = createHash("sha256").update(source).digest("hex").slice(0, 6);
-    if (/(^|-)sid-[A-Za-z0-9]+(?=-|$)/.test(username)) {
-      return username.replace(/(sid-)[A-Za-z0-9]+/, `$1<redacted:${fingerprint}>`);
-    }
-    return `${username || "proxy"}-session-<redacted:${fingerprint}>`;
-  } catch {
-    return "<redacted>";
-  }
+  // 会话编号可能位于用户名或密码中，日志只保留指纹。
+  return createHash("sha256").update(proxyUrl).digest("hex").slice(0, 6);
 }
 
 function redactProxyError(message) {

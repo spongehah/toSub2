@@ -47,10 +47,12 @@ const sub2api = http.createServer(async (req, res) => {
     const body = text ? JSON.parse(text) : null;
     requests.push({ method: req.method, pathname: url.pathname, query: Object.fromEntries(url.searchParams), body });
     if (req.headers["x-api-key"] !== "test-admin-key") return send(res, 401, { message: "invalid admin key" });
-    if (req.method === "GET" && url.pathname === "/api/v1/admin/proxies") {
+    if (req.method === "GET" && ["/api/v1/admin/proxies", "/api/v1/admin/proxies/2"].includes(url.pathname)) {
       // Simulate a small server-side page cap. The bound proxy is on the second page.
-      const page = Number(url.searchParams.get("page"));
+      const detail = url.pathname.endsWith("/2");
+      const page = detail ? 2 : Number(url.searchParams.get("page"));
       const proxy = { id: page, protocol: "socks5h", host: "saved-proxy.example", port: 6000, username: "remote", password: "p@ss", status: "active" };
+      if (detail) return send(res, 200, { data: proxy });
       return send(res, 200, { data: { items: [proxy], total: 2, page, page_size: 1, pages: 2 } });
     }
     if (req.method === "GET" && url.pathname === "/api/v1/admin/proxies/3") {
@@ -263,11 +265,15 @@ try {
   // Existing interactive controls remain usable after the automatic one-time restart.
   const mfa = await api("/api/jobs", "POST", { email: "mfa-prompt@example.com" });
   assert.equal(mfa.status, 201);
-  await waitForStatus("mfa-prompt@example.com", (value) => value.status === "mfa_otp" && value.manualInputAutoRetryCount === 1);
+  // The retry counter advances before the previous prompt disappears. Wait for the new attempt.
+  const waitingAfterRetry = (attempt) => waitForStatus("mfa-prompt@example.com", (value) => (
+    value.attempt === attempt + 1 && value.status === "mfa_otp" && value.manualInputAutoRetryCount === 1
+  ));
+  await waitingAfterRetry(mfa.body.job.attempt);
   await api(`/api/jobs/${mfa.body.job.id}/cancel`, "POST", {});
   const interactive = await api("/api/sub2api/relogin", "POST", { email: "mfa-prompt@example.com", sub2apiAccountId: 404 });
   assert.equal(interactive.status, 202);
-  const waiting = await waitForStatus("mfa-prompt@example.com", (value) => value.status === "mfa_otp" && value.manualInputAutoRetryCount === 1);
+  const waiting = await waitingAfterRetry(interactive.body.attempt);
   assert.equal(waiting.requiresInput, true);
   assert.equal(waiting.inputType, "mfa_otp");
   assert.equal(waiting.operation.updateStatus, "pending");
@@ -408,7 +414,7 @@ try {
   await fs.rm(outputRoot, { recursive: true, force: true });
 }
 
-async function startConsole() {
+async function startConsole(monitorIntervalMs = 3_600_000) {
   child = spawn(process.execPath, [
     "--import", path.join(projectRoot, "test", "mock-proxy-pool-preload.mjs"),
     path.join(projectRoot, "src", "console-server.mjs"),
@@ -422,7 +428,7 @@ async function startConsole() {
       ONBOARDING_PROTOCOL_SCRIPT: protocolPath,
       TOSUB2_MAC_CREDENTIAL_ROOT: path.join(outputRoot, "test-mac-credentials"),
       TOSUB2_TLS_PROFILE: "chrome142",
-      SUB2API_MONITOR_INTERVAL_MS: "3600000",
+      SUB2API_MONITOR_INTERVAL_MS: String(monitorIntervalMs),
       SUB2API_AUTO_REPAIR_COOLDOWN_MS: "0",
       INPUT_WAIT_TIMEOUT_MS: "10000",
       PROXY_CONNECTION_RETRY_BASE_MS: "1",
@@ -719,6 +725,26 @@ async function testProxyFallback(config) {
 
   // The mock rejects both ports on saved-proxy.example, then accepts the pool proxy.
   const remoteProxy = "socks5h://remote:p%40ss@saved-proxy.example:6000";
+  const remoteFallback = [...Array(4).fill(remoteProxy), ...Array(4).fill(savedProxy), currentProxy];
+  async function assertRemoteProxyLog(account) {
+    const { logs } = (await api(`/api/jobs/${account.job.id}/logs`)).body;
+    assert.deepEqual(logs.split("\n").filter((line) => line.startsWith("[proxy] 使用代理")), [
+      "[proxy] 使用代理 1/5 [Sub2API绑定] ID=2 saved-proxy.example:6000",
+      "[proxy] 使用代理 2/5 [本地绑定] saved-proxy.example:5000",
+      "[proxy] 使用代理 3/5 [代理池] current-proxy.example:5000",
+    ]);
+    assert.doesNotMatch(logs, /p@ss|p%40ss|saved-secret|current-secret|saved-user|current-user|remote:/);
+  }
+
+  // The per-row inspection button sends only the email, even with scheduled monitoring off.
+  const single = await prepare("single-inspection");
+  remoteAccounts.get(single.id).proxy_id = 2;
+  const inspection = await api("/api/sub2api/relogin", "POST", { email: single.email, restoreState: true });
+  assert.equal(inspection.status, 202, JSON.stringify(inspection.body));
+  await waitForStatus(single.email, (value) => value.operation?.updateStatus === "succeeded");
+  assert.deepEqual((await attempts(single)).map((value) => value.proxy), remoteFallback);
+  await assertRemoteProxyLog(single);
+
   const newProxy = "socks5h://new-proxy.example:7000";
   const batch = await Promise.all(["batch-one", "batch-two", "new-one", "new-two"].map((name) => prepare(name)));
   await fs.writeFile(batch[1].controlPath, JSON.stringify({ writeCheckpoint: true }));
@@ -727,7 +753,7 @@ async function testProxyFallback(config) {
   remoteAccounts.get(batch[3].id).proxy_id = 3;
   const expected = [
     [...Array(4).fill(savedProxy), currentProxy],
-    [...Array(4).fill(remoteProxy), ...Array(4).fill(savedProxy), currentProxy],
+    remoteFallback,
     [newProxy],
     [newProxy],
   ];
@@ -745,6 +771,7 @@ async function testProxyFallback(config) {
     const trace = await attempts(account);
     assert.deepEqual(trace.map((value) => value.proxy), expected[index]);
     if (index === 1) {
+      await assertRemoteProxyLog(account);
       assert.equal(trace[4].checkpointExists, false, "local proxy must not inherit the remote proxy checkpoint");
       assert.equal(trace[8].checkpointExists, false, "pool proxy must not inherit the local proxy checkpoint");
     }
@@ -758,11 +785,22 @@ async function testProxyFallback(config) {
 
   // A successful monitor login must not persist the remote proxy as the local binding.
   await stopConsole();
-  await startConsole();
+  await startConsole(1_000);
   const original = batch[2];
   await fs.writeFile(original.controlPath, JSON.stringify({ failSaved: false }));
   await relogin(original, true);
   assert.deepEqual((await attempts(original)).map((value) => value.proxy), [newProxy, savedProxy]);
+
+  // Let the scheduled monitor pick up the account without a manual check.
+  await setGlobalProxy(currentProxy);
+  const scheduled = await prepare("scheduled-inspection");
+  remoteAccounts.get(scheduled.id).proxy_id = 2;
+  monitorAccountIds.add(scheduled.id);
+  await api("/api/sub2api/monitor", "POST", { enabled: true, config });
+  await waitFor(() => remoteAccounts.get(scheduled.id).status === "active");
+  assert.equal((await api("/api/sub2api/monitor")).body.lastResult.trigger, "scheduled");
+  assert.deepEqual((await attempts(scheduled)).map((value) => value.proxy), remoteFallback);
+  await assertRemoteProxyLog(scheduled);
 }
 
 async function createCompleted(email, options = {}) {

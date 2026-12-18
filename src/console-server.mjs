@@ -1156,7 +1156,7 @@ async function handleChildClose(job, { code, signal, mode, runId }) {
   if (code === 0 && job.resultSaved && (await fileExists(job.outputPath))) {
     if (mode === "full" && job.fallbackProxyUrl) {
       // 巡检借用的远端绑定仅本轮有效，只有代理池兜底成功才更新本地绑定。
-      if (job.fallbackProxyUrl !== job.autoRepairOperation?.preferredProxyUrl) {
+      if (job.fallbackProxyUrl !== job.autoRepairOperation?.preferredProxy?.url) {
         await saveStoredLoginCredentials(job.email, { ...job, proxyUrl: job.fallbackProxyUrl });
         job.proxyUrl = job.fallbackProxyUrl;
         appendJobLog(job, "[proxy] 备用代理授权成功，已更新账号代理配置。\n");
@@ -1294,8 +1294,14 @@ async function forceReloginJob(job, options = {}, context = {}) {
   if (!canForceRelogin(job) && !inputRetry) {
     throw httpError(409, "当前任务正在进行中，不能重新登录");
   }
-  const preferredProxyUrl = context.autoRepair?.preferredProxyUrl;
-  await reloadMissingJobCredentials(job, { usePool: !preferredProxyUrl });
+  // 单账号巡检、手动全量巡检、后台定时巡检共用代理选择。人工输入重试复用本轮结果。
+  const operation = context.autoRepair;
+  if (operation && !inputRetry && sub2ApiProxyCache?.matches(operation.config)) {
+    operation.preferredProxy = await sub2ApiProxyCache.resolve(operation.accounts);
+    if (shuttingDown) throw httpError(503, "服务正在关闭，已停止巡检");
+  }
+  const preferredProxy = operation?.preferredProxy;
+  const fromPool = await reloadMissingJobCredentials(job, { usePool: !preferredProxy });
   if (inputRetry && (job.runId !== context.inputRetryRunId || !canRestartForManualInput(job, true))) return false;
   if (!canForceRelogin(job) && !inputRetry) {
     throw httpError(409, "当前任务正在进行中，不能重新登录");
@@ -1351,9 +1357,10 @@ async function forceReloginJob(job, options = {}, context = {}) {
   const autoRepairSource = context.autoRepair?.source === "single_relogin"
     ? "sub2api_single_relogin"
     : context.autoRepair ? "sub2api_monitor" : "manual_relogin";
-  beginAuthorizationAutomationAttempt(job, autoRepairSource, preferredProxyUrl);
+  beginAuthorizationAutomationAttempt(job, autoRepairSource, preferredProxy?.url);
   recordJobOperation(job, context.autoRepair ? "automatic_relogin" : "relogin");
   appendJobLog(job, `\n[relogin] 第 ${job.attempt} 次授权：跳过刷新令牌并强制重新登录。\n`);
+  logJobProxy(job, preferredProxy ? "Sub2API绑定" : fromPool ? "代理池" : "本地绑定", preferredProxy?.id);
   if (job.hasTotpCredential && !job.totpSecret) {
     appendJobLog(job, "[mfa] 本地未能读取已记录的 2FA 密钥，遇到 2FA 时需要手动输入验证码。\n");
   }
@@ -1366,16 +1373,19 @@ async function reloadMissingJobCredentials(job, { usePool = true } = {}) {
     (job.password || !job.hasPasswordCredential)
     && (job.totpSecret || !job.hasTotpCredential)
     && job.proxyUrl
-  ) return;
+  ) return false;
   const stored = await loadStoredLoginCredentials(job.email);
   job.password ||= stored.password;
   job.totpSecret ||= stored.totpSecret;
-  job.proxyUrl ||= stored.proxyUrl || (usePool ? resolveAccountProxyUrl(null) : null);
+  job.proxyUrl ||= stored.proxyUrl;
+  const fromPool = !job.proxyUrl && usePool;
+  if (fromPool) job.proxyUrl = resolveAccountProxyUrl(null);
   if (job.password) job.hasPasswordCredential = true;
   if (job.totpSecret) job.hasTotpCredential = true;
   if (stored.password || stored.totpSecret || stored.proxyUrl) {
     await saveStoredLoginCredentials(job.email, job);
   }
+  return fromPool;
 }
 
 async function startTotpSetup(job, options = {}) {
@@ -1949,6 +1959,19 @@ function consumeOutput(job, rawText) {
   touch(job);
 }
 
+function logJobProxy(job, source, proxyId) {
+  const proxyUrl = job.fallbackProxyUrl || job.proxyUrl;
+  if (!proxyUrl) {
+    appendJobLog(job, "[proxy] 未配置代理，使用直连。\n");
+    return;
+  }
+  // 只记录接入地址，不输出 URL 中的用户名和密码。
+  const { hostname, port, protocol } = new URL(proxyUrl);
+  const address = `${hostname}:${port || (protocol === "https:" ? 443 : protocol === "http:" ? 80 : 1080)}`;
+  const id = proxyId ? ` ID=${proxyId}` : "";
+  appendJobLog(job, `[proxy] 使用代理 ${job.attemptedProxyUrls.size}/${MAX_JOB_PROXIES} [${source}]${id} ${address}\n`);
+}
+
 async function selectNextJobProxy(job, mode) {
   if (mode !== "full") return false;
   job.attemptedProxyUrls ||= new Set([job.proxyUrl || ""]);
@@ -1970,8 +1993,7 @@ async function selectNextJobProxy(job, mode) {
   job.proxyConnectionFailureCount = 0;
   job.proxySessionAttemptIds.clear();
   job.proxyAttemptParserTail = "";
-  const action = useBinding ? "切换至本地绑定代理" : "随机切换代理";
-  appendJobLog(job, `[proxy] 当前代理网络重试已结束，${action} ${job.attemptedProxyUrls.size}/${MAX_JOB_PROXIES}（${new URL(proxyUrl).host}）。\n`);
+  logJobProxy(job, useBinding ? "本地绑定" : "代理池");
   return true;
 }
 
@@ -3277,9 +3299,12 @@ function publicSub2ApiMonitorState() {
 
 function scheduleSub2ApiMonitor() {
   // 巡检频率变化不影响代理刷新周期，切换后端或密钥时重建缓存。
-  if (!sub2ApiMonitorConfig?.enabled || shuttingDown || !sub2ApiProxyCache?.matches(sub2ApiMonitorConfig)) {
+  if (!sub2ApiMonitorConfig || shuttingDown || !sub2ApiProxyCache?.matches(sub2ApiMonitorConfig)) {
     sub2ApiProxyCache?.stop();
     sub2ApiProxyCache = null;
+    if (sub2ApiMonitorConfig && !shuttingDown) {
+      sub2ApiProxyCache = new Sub2ApiProxyCache(sub2ApiMonitorConfig, requestSub2Api, normalizeProxyUrl);
+    }
   }
   if (sub2ApiMonitorTimer) {
     clearInterval(sub2ApiMonitorTimer);
@@ -3287,7 +3312,6 @@ function scheduleSub2ApiMonitor() {
   }
   sub2ApiMonitorState.nextCheckAt = null;
   if (!sub2ApiMonitorConfig?.enabled || shuttingDown) return;
-  sub2ApiProxyCache ??= new Sub2ApiProxyCache(sub2ApiMonitorConfig, requestSub2Api, normalizeProxyUrl);
   const interval = effectiveSub2ApiMonitorIntervalMs();
   sub2ApiMonitorState.nextCheckAt = new Date(Date.now() + interval).toISOString();
   sub2ApiMonitorTimer = setInterval(() => {
@@ -3306,7 +3330,6 @@ async function runSub2ApiMonitor(trigger = "scheduled") {
     return sub2ApiMonitorPromise;
   }
   const config = { ...sub2ApiMonitorConfig, groupIds: [...sub2ApiMonitorConfig.groupIds] };
-  const proxyCache = sub2ApiProxyCache?.matches(config) ? sub2ApiProxyCache : null;
   // 一轮内统一使用开始时的北京时间和账号年龄，避免跨时段或远端分页导致窗口不一致。
   const monitorNow = Date.now();
   const planMonitorWindows = resolveSub2ApiPlanMonitorWindows(config.planMonitorWindows, config.planMonitorWindowSchedules, monitorNow);
@@ -3408,7 +3431,6 @@ async function runSub2ApiMonitor(trigger = "scheduled") {
 
           const operation = createSub2ApiAutoRepairOperation(config, accounts);
           const enqueueStart = performance.now();
-          operation.preferredProxyUrl = await proxyCache?.resolve(operation.accounts);
           if (shuttingDown) throw httpError(503, "服务正在关闭，已停止号池巡检");
           await forceReloginJob(job, {}, { autoRepair: operation });
           enqueueMs += performance.now() - enqueueStart;
@@ -3713,12 +3735,13 @@ async function handleSub2ApiReloginRequest(req, res, requestUrl) {
       }
       if (shuttingDown) throw sub2ApiReloginError(409, "SERVICE_SHUTTING_DOWN", "服务正在关闭，请稍后重试");
       const config = { ...sub2ApiMonitorConfig };
-      const accountId = providedId ? body.sub2apiAccountId : (await findSub2ApiAccountByEmail(config, email))?.id;
+      const account = providedId ? { id: body.sub2apiAccountId } : await findSub2ApiAccountByEmail(config, email);
+      const accountId = account?.id;
       if (!Number.isSafeInteger(accountId) || accountId <= 0) {
         throw sub2ApiReloginError(404, "SUB2API_ACCOUNT_NOT_FOUND", "Sub2API 中未找到名称包含该邮箱的 OpenAI OAuth 账号");
       }
       // 显式 ID 不在启动时查询；仅更新信息模式在回写前读取远端快照进行合并。
-      const operation = createSub2ApiAutoRepairOperation(config, [{ id: accountId }]);
+      const operation = createSub2ApiAutoRepairOperation(config, [account]);
       operation.source = "single_relogin";
       operation.restoreState = body.restoreState !== false;
       job.sub2apiRelogin = {
@@ -3768,7 +3791,7 @@ async function findSub2ApiAccountByEmail(config, email) {
   if (!account) return null;
   const id = Number(account.id);
   if (!Number.isSafeInteger(id) || id <= 0) throw httpError(502, "Sub2API 查询返回了无效账号 ID");
-  return { id };
+  return { id, proxy_id: account.proxy_id ?? account.proxy?.id };
 }
 
 function sub2ApiAccountEmail(account) {
@@ -4354,7 +4377,6 @@ function beginAuthorizationAutomationAttempt(job, source, preferredProxyUrl) {
   clearJobProxyRotation(job);
   if (preferredProxyUrl && preferredProxyUrl !== job.proxyUrl) {
     job.fallbackProxyUrl = preferredProxyUrl;
-    appendJobLog(job, "[proxy] 本轮巡检优先使用 Sub2API 账号绑定代理。\n");
   }
   job.attemptedProxyUrls = new Set([job.fallbackProxyUrl || job.proxyUrl || ""]);
   job.authAutomationAttempt = {
