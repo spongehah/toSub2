@@ -1053,13 +1053,12 @@ async function loginChatgptWeb(client, { chatgptBase, authBase, email, rl, passw
     });
   } else if (isEmailVerificationPage(authPage.finalUrl)) {
     loginMethod = "email_otp";
-    console.log(`[email-otp-requested-at] ${authRequestStartedAt}`);
-    console.log("[3/5] Email OTP page reached. Enter code, or type r to resend.");
     authenticated = await verifyEmailOtp(client, {
       authBase,
       rl,
       deviceId,
       referer: authPage.finalUrl,
+      requestedAt: authRequestStartedAt,
     });
   } else if (isCompletedChatgptLoginPage(authPage.finalUrl, chatgptBase, client)) {
     loginMethod = "existing_session";
@@ -1073,8 +1072,7 @@ async function loginChatgptWeb(client, { chatgptBase, authBase, email, rl, passw
     throw new Error(`UNEXPECTED_LOGIN_PAGE: Expected password or email verification, received ${pathname}`);
   }
 
-  const mfaRequired = isMfaChallengePayload(authenticated);
-  authenticated = await completeTotpMfaIfNeeded(client, {
+  const mfa = await completeTotpMfaIfNeeded(client, {
     authBase,
     rl,
     deviceId,
@@ -1082,24 +1080,35 @@ async function loginChatgptWeb(client, { chatgptBase, authBase, email, rl, passw
     totpSecret,
     referer: authPage.finalUrl,
   });
-  authenticated = await completeAccountProfileIfNeeded(client, {
-    authBase,
-    deviceId,
-    payload: authenticated,
-  });
-  authenticated = await selectChatgptLoginWorkspaceIfNeeded(client, {
-    authBase,
-    payload: authenticated,
-  });
-  const callback = await continueFlow(client, authenticated);
+  // A successful MFA response can still lead to an email challenge, including via redirects.
+  let callback = await continueWebLogin(client, { authBase, deviceId, payload: mfa ? mfa.data : authenticated });
+  if (mfa && isEmailVerificationPage(callback?.finalUrl)) {
+    const verified = await verifyEmailOtp(client, {
+      authBase,
+      rl,
+      deviceId,
+      referer: callback.finalUrl,
+      requestedAt: mfa.requestedAt,
+    });
+    callback = await continueWebLogin(client, { authBase, deviceId, payload: verified });
+    if (isEmailVerificationPage(callback?.finalUrl)) {
+      throw new Error("EMAIL_VERIFICATION_REQUIRED: Email verification did not advance the login flow.");
+    }
+  }
   return {
     deviceId,
     authSessionLoggingId,
     callbackUrl: callback?.finalUrl || null,
     emailVerified: true,
     loginMethod,
-    mfaVerified: mfaRequired,
+    mfaVerified: Boolean(mfa),
   };
+}
+
+async function continueWebLogin(client, { authBase, deviceId, payload }) {
+  const profile = await completeAccountProfileIfNeeded(client, { authBase, deviceId, payload });
+  const selected = await selectChatgptLoginWorkspaceIfNeeded(client, { authBase, payload: profile });
+  return continueFlow(client, selected);
 }
 
 async function selectChatgptLoginWorkspaceIfNeeded(client, { authBase, payload }) {
@@ -1142,7 +1151,7 @@ async function verifyPassword(client, { authBase, rl, deviceId, password, refere
 }
 
 async function completeTotpMfaIfNeeded(client, { authBase, rl, deviceId, payload, totpSecret, referer }) {
-  if (!isMfaChallengePayload(payload)) return payload;
+  if (!isMfaChallengePayload(payload)) return null;
   const factor = pickTotpFactor(payload);
   if (!factor?.id) throw new Error("2FA is required, but the response does not contain a TOTP factor ID");
 
@@ -1170,13 +1179,14 @@ async function completeTotpMfaIfNeeded(client, { authBase, rl, deviceId, payload
         deviceId,
         flow: "password_verify",
       });
+      const requestedAt = new Date().toISOString();
       const { data } = await authJsonStep(client, authBase, "POST", "/api/accounts/mfa/verify", {
         type: "totp",
         id: factor.id,
         code,
       }, { referer: challengeUrl, headers: sentinelHeaders });
       console.log("[ok] 2FA verification accepted");
-      return data;
+      return { data, requestedAt };
     } catch (error) {
       if (!isRejectedTotpError(error)) throw error;
       console.log(
@@ -1925,7 +1935,9 @@ async function askEmailOtp(rl, client, authBase) {
   }
 }
 
-async function verifyEmailOtp(client, { authBase, rl, deviceId, referer }) {
+async function verifyEmailOtp(client, { authBase, rl, deviceId, referer, requestedAt }) {
+  console.log(`[email-otp-requested-at] ${requestedAt}`);
+  console.log("[3/5] Email OTP page reached. Enter code, or type r to resend.");
   for (;;) {
     const emailCode = await askEmailOtp(rl, client, authBase);
     try {

@@ -65,10 +65,13 @@ const server = http.createServer(async (req, res) => {
     passwordVerifyCount = 0;
     emailOtpValidateCount = 0;
     selectedEmail = url.searchParams.get("login_hint") || selectedEmail;
-    const passwordMode = !["email-mfa@example.com", "email-first-password@example.com", "password-redirect-email@example.com"].includes(selectedEmail);
+    const passwordMode = ![
+      "email-mfa@example.com", "email-first-password@example.com", "password-redirect-email@example.com", "mfa-email@example.com",
+    ].includes(selectedEmail);
     return sendJson(res, 200, { url: `${base}/api/accounts/authorize?mode=${passwordMode ? "password" : "email"}` });
   }
   if (req.method === "GET" && url.pathname === "/api/accounts/authorize") {
+    if (selectedEmail === "mfa-email@example.com") return redirect(res, `${base}/email-verification?auth_page=initial`);
     return redirect(res, `${base}${url.searchParams.get("mode") === "email" ? "/email-verification" : "/log-in/password"}`);
   }
   if (req.method === "GET" && url.pathname === "/log-in/password") {
@@ -84,6 +87,9 @@ const server = http.createServer(async (req, res) => {
   if (req.method === "GET" && url.pathname === "/email-verification") {
     emailVerificationPageCount += 1;
     return sendText(res, 200, '<html><title>Check inbox</title><a href="/log-in/password">Continue with password</a></html>', "text/html");
+  }
+  if (req.method === "GET" && url.pathname === "/after-mfa") {
+    return redirect(res, `${base}/email-verification`);
   }
   if (req.method === "POST" && url.pathname === "/backend-api/sentinel/req") {
     const payload = parseJson(body);
@@ -112,6 +118,11 @@ const server = http.createServer(async (req, res) => {
     const payload = parseJson(body);
     if (payload.code !== "123456" || Object.keys(payload).length !== 1) {
       return sendJson(res, 400, { error: { message: "invalid email code" } });
+    }
+    if (["mfa-email@example.com", "mfa-redirect@example.com"].includes(selectedEmail)) {
+      const query = selectedEmail === "mfa-email@example.com" ? "?auth_page=after-mfa" : "";
+      if (req.headers.referer !== `${base}/email-verification${query}`) return sendText(res, 400, "wrong email page referer");
+      return sendJson(res, 200, workspacePayload());
     }
     return sendJson(res, 200, mfaPayload());
   }
@@ -158,16 +169,13 @@ const server = http.createServer(async (req, res) => {
     if (selectedEmail === "skip-workspace@example.com") {
       return sendJson(res, 200, { continue_url: `${base}/web-callback`, page: { type: "workspace" } });
     }
-    return sendJson(res, 200, {
-      continue_url: `${base}/workspace`,
-      page: { type: "workspace" },
-      "oai-client-auth-session": {
-        workspaces: [
-          { id: organizationWorkspaceId, kind: "organization" },
-          { id: personalWorkspaceId, kind: "personal" },
-        ],
-      },
-    });
+    if (selectedEmail === "mfa-email@example.com") {
+      return sendJson(res, 200, { continue_url: `${base}/email-verification?auth_page=after-mfa`, page: { type: "email_otp_verification" } });
+    }
+    if (selectedEmail === "mfa-redirect@example.com") {
+      return sendJson(res, 200, { continue_url: `${base}/after-mfa`, page: { type: "external_url" } });
+    }
+    return sendJson(res, 200, workspacePayload());
   }
   if (req.method === "GET" && url.pathname === "/workspace") {
     return sendText(res, 200, "<html><title>Select workspace</title></html>", "text/html");
@@ -233,6 +241,19 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(port, "127.0.0.1", () => console.log(`[ok] Mock password/MFA server: ${base}`));
+
+function workspacePayload() {
+  return {
+    continue_url: `${base}/workspace`,
+    page: { type: "workspace" },
+    "oai-client-auth-session": {
+      workspaces: [
+        { id: organizationWorkspaceId, kind: "organization" },
+        { id: personalWorkspaceId, kind: "personal" },
+      ],
+    },
+  };
+}
 
 function mfaPayload() {
   return {

@@ -1828,7 +1828,13 @@ function consumeOutput(job, rawText) {
     setStage(job, "starting", "新登录状态被服务端拒绝，正在自动重新获取邮箱验证码");
   }
 
-  if (scan.includes("Email OTP (r=resend, q=quit):")) {
+  // Automatic 2FA and the next email prompt can arrive in the same output chunk.
+  const emailPromptIndex = scan.lastIndexOf("Email OTP (r=resend, q=quit):");
+  const mfaReachedIndex = scan.lastIndexOf("[mfa] TOTP 2FA challenge reached.");
+  const mfaPromptIndex = scan.lastIndexOf("2FA OTP (6 digits, q=quit):");
+  const latestMfaIndex = Math.max(mfaReachedIndex, mfaPromptIndex);
+  if (latestMfaIndex >= 0) markAuthorizationRequirement(job, "mfa");
+  if (emailPromptIndex > latestMfaIndex) {
     markAuthorizationRequirement(job, "emailOtp");
     const rejected = scan.includes("[email-otp-rejected]");
     setStage(
@@ -1841,6 +1847,10 @@ function consumeOutput(job, rawText) {
           : "请输入邮箱验证码",
     );
     if (job.mailApiUrl) void beginMailPolling(job);
+  } else if (mfaReachedIndex > mfaPromptIndex) {
+    setStage(job, "working", job.totpSecret ? "正在自动完成 2FA 验证" : "正在准备 2FA 验证");
+  } else if (mfaPromptIndex > mfaReachedIndex) {
+    setStage(job, "mfa_otp", "请输入 6 位 2FA 验证码");
   }
   if (scan.includes("Password (q=quit):")) {
     markAuthorizationRequirement(job, "password");
@@ -1849,15 +1859,6 @@ function consumeOutput(job, rawText) {
   }
   if (scan.includes("2FA setup OTP (6 digits, q=quit):")) {
     setStage(job, "totp_setup_otp", "请将密钥添加到验证器后输入当前 6 位验证码");
-  }
-  const mfaReachedIndex = scan.lastIndexOf("[mfa] TOTP 2FA challenge reached.");
-  const mfaPromptIndex = scan.lastIndexOf("2FA OTP (6 digits, q=quit):");
-  if (mfaReachedIndex > mfaPromptIndex) {
-    markAuthorizationRequirement(job, "mfa");
-    setStage(job, "working", job.totpSecret ? "正在自动完成 2FA 验证" : "正在准备 2FA 验证");
-  } else if (mfaPromptIndex > mfaReachedIndex) {
-    markAuthorizationRequirement(job, "mfa");
-    setStage(job, "mfa_otp", "请输入 6 位 2FA 验证码");
   }
   if (scan.includes("[mfa] Generated a 6-digit code from the configured 2FA key.")) {
     markAuthorizationAutomatic(job, "mfa");

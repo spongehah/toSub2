@@ -230,6 +230,36 @@ try {
   assert.equal(stateAfterRedirect.chatgptWorkspaceSelected, false);
   assert.equal(stateAfterRedirect.workspaceSelectionCount, stateAfterEmailFirst.workspaceSelectionCount);
   await assert.rejects(fs.access(redirectedOutputPath), { code: "ENOENT" });
+
+  for (const scenario of ["mfa-email", "mfa-redirect"]) {
+    const email = `${scenario}@example.com`;
+    const exportPath = path.join(tempRoot, `${scenario}.json`);
+    const result = await runNode([
+      path.join(projectRoot, "src", "protocol-login.mjs"),
+      "--email", email,
+      "--chatgpt-base", baseUrl,
+      "--auth-base", baseUrl,
+      "--output-mode", "sub2api",
+      "--sub2api-out", exportPath,
+    ], {
+      CHATGPT_LOGIN_PASSWORD: "local-test-password",
+      CHATGPT_TOTP_SECRET: "JBSWY3DPEHPK3PXP",
+    }, [{ pattern: /Email OTP \(r=resend/, value: "123456" }]);
+    assert.equal(result.code, 0, processFailure(result));
+    assert.match(result.output, /Password accepted.*2FA verification accepted.*\[email-otp-requested-at\].*Email OTP \(r=resend.*Select ChatGPT login workspace.*Saved sub2api import/s);
+    assert.equal(result.output.match(/Password accepted/g)?.length, 1);
+    const beforeOtp = result.output.split("Email OTP (r=resend")[0];
+    assert.doesNotMatch(beforeOtp, /\[checkpoint\]|Start Codex OAuth flow|\[auth-expired\]/);
+    const after = await fetch(`${baseUrl}/__test/state`).then((response) => response.json());
+    if (scenario === "mfa-email") {
+      assert.equal(after.passwordPageReferer, `${baseUrl}/email-verification?auth_page=initial`);
+      assert.equal(after.emailVerificationPageCount, 2);
+    }
+    assert.equal(after.emailOtpValidateCount, 1);
+    assert.equal(after.chatgptWorkspaceSelected, true);
+    const data = JSON.parse(await fs.readFile(exportPath, "utf8"));
+    assert.equal(data.accounts?.[0]?.credentials?.email, email);
+  }
   console.log("password/email OTP + 2FA workspace smoke tests passed");
 } catch (error) {
   error.message = `${error.message}\nMock server output:\n${serverLogs}`;

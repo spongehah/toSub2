@@ -305,6 +305,19 @@ try {
     return;
   }
 
+  if (args.email === "auto-mfa-email@example.com") {
+    // Keep the automatic 2FA markers and the next prompt in the same parser window.
+    const code = await rl.question(
+      "[mfa] TOTP 2FA challenge reached.\n" +
+      "[mfa] Generated a 6-digit code from the configured 2FA key.\n" +
+      "[ok] 2FA verification accepted\n" +
+      "Email OTP (r=resend, q=quit): ",
+    );
+    if (code !== "123456") throw new Error("Expected the manually submitted email OTP");
+    await writeCompleted(args.sub2apiOut, args.email);
+    return;
+  }
+
   if (args.email === "monitor-banned@example.com" && (await fileExists(args.sub2apiOut))) {
     console.error('[error] HTTP 403: { "error": { "message": "Your account has been deactivated.", "code": "account_deactivated" } }');
     process.exitCode = 1;

@@ -376,7 +376,8 @@ try {
   });
   assert.equal(mfaPromptResponse.status, 201);
   const mfaPromptJobId = (await mfaPromptResponse.json()).job.id;
-  const mfaPromptJob = await waitForJob(headers, mfaPromptJobId, (value) => value.status === "mfa_otp");
+  // The first manual prompt triggers a full relogin. Submit only to the new process.
+  const mfaPromptJob = await waitForJob(headers, mfaPromptJobId, (value) => value.attempt === 2 && value.status === "mfa_otp");
   assert.equal(mfaPromptJob.prompt, "请输入 6 位 2FA 验证码");
   const mfaInputResponse = await fetch(`${baseUrl}/api/jobs/${mfaPromptJobId}/input`, {
     method: "POST",
@@ -386,6 +387,23 @@ try {
   assert.equal(mfaInputResponse.status, 200, await mfaInputResponse.text());
   await waitForJob(headers, mfaPromptJobId, (value) => value.status === "completed");
 
+  const afterMfaResponse = await fetch(`${baseUrl}/api/jobs`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ email: "auto-mfa-email@example.com", password: "test-password", totpSecret: "NB2W45DFOIZAQWER" }),
+  });
+  assert.equal(afterMfaResponse.status, 201);
+  const afterMfaId = (await afterMfaResponse.json()).job.id;
+  const afterMfaJob = await waitForJob(headers, afterMfaId, (value) => value.attempt === 2 && value.status === "email_otp");
+  assert.equal(afterMfaJob.prompt, "请输入邮箱验证码");
+  const afterMfaInput = await fetch(`${baseUrl}/api/jobs/${afterMfaId}/input`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ action: "email_otp", value: "123456" }),
+  });
+  assert.equal(afterMfaInput.status, 200, await afterMfaInput.text());
+  await waitForJob(headers, afterMfaId, (value) => value.status === "completed");
+
   const wrongEmailOtpResponse = await fetch(`${baseUrl}/api/jobs`, {
     method: "POST",
     headers,
@@ -393,7 +411,7 @@ try {
   });
   assert.equal(wrongEmailOtpResponse.status, 201);
   const wrongEmailOtpJobId = (await wrongEmailOtpResponse.json()).job.id;
-  await waitForJob(headers, wrongEmailOtpJobId, (value) => value.status === "email_otp");
+  await waitForJob(headers, wrongEmailOtpJobId, (value) => value.attempt === 2 && value.status === "email_otp");
   const wrongEmailOtpInput = await fetch(`${baseUrl}/api/jobs/${wrongEmailOtpJobId}/input`, {
     method: "POST",
     headers,
@@ -428,7 +446,7 @@ try {
   const phoneInputJob = await waitForJob(
     headers,
     phoneFallbackJobId,
-    (value) => value.status === "phone" && value.manualInputAutoRetryCount === 1,
+    (value) => value.attempt === 2 && value.status === "phone" && value.manualInputAutoRetryCount === 1,
   );
   const firstPhoneInput = await fetch(`${baseUrl}/api/jobs/${phoneFallbackJobId}/input`, {
     method: "POST",
@@ -538,7 +556,7 @@ try {
   const loginCompletedJob = await waitForJob(
     headers,
     incompleteAuthorizationId,
-    (value) => value.status === "phone" && value.canAddPassword,
+    (value) => value.attempt === 2 && value.status === "phone" && value.canAddPassword,
   );
   assert.equal(loginCompletedJob.canDownload, false);
 
@@ -569,7 +587,7 @@ try {
     body: "{}",
   });
   assert.equal(continueAuthorizationResponse.status, 200, await continueAuthorizationResponse.text());
-  await waitForJob(headers, incompleteAuthorizationId, (value) => value.status === "phone");
+  await waitForJob(headers, incompleteAuthorizationId, (value) => value.attempt === incompletePasswordAdded.attempt + 2 && value.status === "phone");
   const continuedPhoneResponse = await fetch(`${baseUrl}/api/jobs/${incompleteAuthorizationId}/input`, {
     method: "POST",
     headers,
@@ -596,7 +614,7 @@ try {
   const totpLoginCompleted = await waitForJob(
     headers,
     incompleteTotpId,
-    (value) => value.status === "phone" && value.canSetupTotp,
+    (value) => value.attempt === 2 && value.status === "phone" && value.canSetupTotp,
   );
   assert.equal(totpLoginCompleted.canDownload, false);
 
@@ -625,7 +643,7 @@ try {
     body: "{}",
   });
   assert.equal(continueTotpAuthorizationResponse.status, 200, await continueTotpAuthorizationResponse.text());
-  await waitForJob(headers, incompleteTotpId, (value) => value.status === "phone");
+  await waitForJob(headers, incompleteTotpId, (value) => value.attempt === incompleteTotpCompleted.attempt + 2 && value.status === "phone");
   const continuedTotpPhoneResponse = await fetch(`${baseUrl}/api/jobs/${incompleteTotpId}/input`, {
     method: "POST",
     headers,
@@ -932,7 +950,7 @@ try {
   const manualPhoneText = await manualPhoneResponse.text();
   assert.equal(manualPhoneResponse.status, 201, manualPhoneText);
   const manualPhoneJobId = JSON.parse(manualPhoneText).job.id;
-  await waitForJob(headers, manualPhoneJobId, (value) => value.status === "phone");
+  await waitForJob(headers, manualPhoneJobId, (value) => value.attempt === 2 && value.status === "phone");
   const manualPhoneInput = await fetch(`${baseUrl}/api/jobs/${manualPhoneJobId}/input`, {
     method: "POST",
     headers,
@@ -1368,6 +1386,7 @@ try {
       jobId,
       profileJob.id,
       mfaPromptJobId,
+      afterMfaId,
       wrongEmailOtpJobId,
       ...batch.jobs.map((item) => item.id),
       proxyRetryCreated.job.id,
@@ -1390,7 +1409,7 @@ try {
     throw new Error(`delete request failed with HTTP ${deleteResponse.status}: ${await deleteResponse.text()}`);
   }
   const deleted = await deleteResponse.json();
-  assert.equal(deleted.deleted, 33);
+  assert.equal(deleted.deleted, 34);
 
   const finalPage = await (await fetch(`${baseUrl}/api/jobs`, { headers })).json();
   assert.equal(finalPage.pagination.total, 0);
