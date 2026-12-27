@@ -5488,17 +5488,14 @@ function parseAccountLineWithDelimiter(line, delimiter, lineNumber) {
       totpValue = totp.value;
     }
   } else if (totpCandidates.length > 1) {
+    // A password can look like Base32. In email----password----2FA, a URL may precede or follow 2FA.
     const conventionalPasswordTotp = delimiter.id.startsWith("hyphen-")
-      && split.separators.length === 2
-      && fields.length === 3
+      && fields.length === 3 + urls.length
       && emailRange.start === 0
       && emailRange.end === 0
-      && urls.length === 0
       && totpCandidates.length === 2
-      && totpCandidates[0].index === 1
-      && totpCandidates[1].index === 2;
+      && totpCandidates[0].index === 1;
     if (!conventionalPasswordTotp) return null;
-    // A 16-character password can also look like Base32; in email----password----2FA, the final field is 2FA.
     totp = totpCandidates[1];
     totp.type = "totp";
     totpValue = totp.value;

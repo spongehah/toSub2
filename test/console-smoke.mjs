@@ -839,6 +839,8 @@ try {
     `space-group@example.org  grouped-password  JBSW  Y3DP  EHPK  3PXP`,
     `base32-password@example.org----ABCDEFGHIJKLMNOP----${mailApiUrl}`,
     "biers.ellipse.case@icloud.com----aBCD2345eFGH6723----JBSWY3DPEHPK3PXPNB2W45DFOIZAQWER",
+    `base32-mail@example.org----aBCD2345eFGH6723iJ----JBSWY3DPEHPK3PXPNB2W45DFOIZAQWER----${mailApiUrl}?id=base32-mail@example.org`,
+    `base32-mail-first@example.org----aBCD2345eFGH6723iJ----${mailApiUrl}----JBSWY3DPEHPK3PXPNB2W45DFOIZAQWER`,
     "dot-password@example.com----r7.UjRUWVVS----JBSWY3DPEHPK3PXP",
     "email-like-password@example.com---4M93wSP8@G60E.rI---SDQGYTNAYA3LTDAUHRBZD6FEQTR6LMRJ",
     `two-emails@example.com----second@example.net----${mailApiUrl}`,
@@ -851,7 +853,7 @@ try {
   const batchText = await batchResponse.text();
   assert.equal(batchResponse.status, 201, batchText);
   const batch = JSON.parse(batchText);
-  assert.equal(batch.jobs.length, 15);
+  assert.equal(batch.jobs.length, 17);
   batch.jobs
     .filter((item) => !["manual-totp@example.net", "reverse.api-order@example.xyz"].includes(item.email))
     .forEach((item) => assert.equal(item.loginMode, "password"));
@@ -859,6 +861,8 @@ try {
     .filter((item) => [
       "password-mail@example.com",
       "password-mail-totp@example.com",
+      "base32-mail@example.org",
+      "base32-mail-first@example.org",
       "smart.user-name@sub.example.co.uk",
       "pipe-password@example.dev",
       "reverse.api-order@example.xyz",
@@ -877,6 +881,8 @@ try {
   assert.equal(batch.jobs.find((item) => item.email === "base32-password@example.org").loginMode, "password");
   assert.equal(batch.jobs.find((item) => item.email === "biers.ellipse.case@icloud.com").hasTotpKey, true);
   assert.equal(batch.jobs.find((item) => item.email === "biers.ellipse.case@icloud.com").loginMode, "password");
+  assert.equal(batch.jobs.find((item) => item.email === "base32-mail@example.org").hasTotpKey, true);
+  assert.equal(batch.jobs.find((item) => item.email === "base32-mail-first@example.org").hasTotpKey, true);
   assert.equal(batch.jobs.find((item) => item.email === "dot-password@example.com").hasTotpKey, true);
   assert.equal(batch.jobs.find((item) => item.email === "dot-password@example.com").loginMode, "password");
   assert.equal(batch.jobs.find((item) => item.email === "email-like-password@example.com").hasTotpKey, true);
@@ -904,6 +910,8 @@ try {
     `user---tag@example.com----hyphen-email-password`,
     `base32-password@example.org----ABCDEFGHIJKLMNOP----${mailApiUrl}`,
     "biers.ellipse.case@icloud.com----aBCD2345eFGH6723----JBSWY3DPEHPK3PXPNB2W45DFOIZAQWER",
+    `base32-mail@example.org----aBCD2345eFGH6723iJ----${mailApiUrl}?id=base32-mail@example.org----JBSWY3DPEHPK3PXPNB2W45DFOIZAQWER`,
+    `base32-mail-first@example.org----aBCD2345eFGH6723iJ----${mailApiUrl}----JBSWY3DPEHPK3PXPNB2W45DFOIZAQWER`,
     "dot-password@example.com----r7.UjRUWVVS----JBSWY3DPEHPK3PXP",
     "email-like-password@example.com----4M93wSP8@G60E.rI----SDQGYTNAYA3LTDAUHRBZD6FEQTR6LMRJ",
     `two-emails@example.com----second@example.net----${mailApiUrl}`,
@@ -1409,7 +1417,7 @@ try {
     throw new Error(`delete request failed with HTTP ${deleteResponse.status}: ${await deleteResponse.text()}`);
   }
   const deleted = await deleteResponse.json();
-  assert.equal(deleted.deleted, 34);
+  assert.equal(deleted.deleted, 36);
 
   const finalPage = await (await fetch(`${baseUrl}/api/jobs`, { headers })).json();
   assert.equal(finalPage.pagination.total, 0);
