@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 
-const DEFAULT_TIMEOUT_MS = 60_000;
+const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_HTML_DETAIL_FETCHES = 5;
 const OTP_PATTERN = /(?:^|\D)(\d{6})(?!\d)/g;

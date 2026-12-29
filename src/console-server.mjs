@@ -43,9 +43,12 @@ const MIN_SUB2API_MONITOR_INTERVAL_MINUTES = 1;
 const MAX_SUB2API_MONITOR_INTERVAL_MINUTES = 1440;
 const SUB2API_MONITOR_INTERVAL_MS = readDurationEnv("SUB2API_MONITOR_INTERVAL_MS", DEFAULT_SUB2API_MONITOR_INTERVAL_MINUTES * 60_000, 1_000);
 const SUB2API_AUTO_REPAIR_COOLDOWN_MS = readDurationEnv("SUB2API_AUTO_REPAIR_COOLDOWN_MS", 5 * 60_000, 0);
-const MAIL_POLL_INTERVAL_MS = 2_500;
-const MAIL_POLL_TIMEOUT_MS = 10 * 60_000;
-const INPUT_WAIT_TIMEOUT_MS = readDurationEnv("INPUT_WAIT_TIMEOUT_MS", 3 * 60_000, 1_000);
+const MAIL_POLL_INTERVAL_MS = readDurationEnv("MAIL_POLL_INTERVAL_MS", 2_500, 50);
+const MAIL_POLL_ROUND_TIMEOUT_MS = readDurationEnv("MAIL_POLL_ROUND_TIMEOUT_MS", 30_000, 200);
+const MAIL_POLL_TIMEOUT_MS = readDurationEnv("MAIL_POLL_TIMEOUT_MS", 60_000, 400);
+const MAIL_FETCH_TIMEOUT_MS = 30_000;
+const MAIL_POLL_MAX_RESENDS = 1;
+const INPUT_WAIT_TIMEOUT_MS = readDurationEnv("INPUT_WAIT_TIMEOUT_MS", 60_000, 1_000);
 const INPUT_WAIT_STATUSES = new Set(["email_otp", "password", "mfa_otp", "totp_setup_otp", "phone", "phone_otp"]);
 const MAX_MAIL_REQUEST_BODY_BYTES = 64 * 1024;
 const MAX_MAIL_REQUEST_HEADERS = 64;
@@ -721,7 +724,9 @@ async function handleApi(req, res, requestUrl) {
 
   if (req.method === "POST" && requestUrl.pathname === "/api/sub2api/monitor/check") {
     if (!sub2ApiMonitorConfig?.enabled) throw httpError(409, "请先启用 Sub2API 号池监控");
-    const result = await runSub2ApiMonitor("manual");
+    const body = await readJson(req);
+    const includeIneligible = body?.includeIneligible === true;
+    const result = await runSub2ApiMonitor("manual", { includeIneligible });
     sendJson(res, 200, { ...publicSub2ApiMonitorState(), result });
     return;
   }
@@ -917,6 +922,8 @@ async function startJob(email, credentials = {}, proxyUrl = null, { registerOnly
     mailApiError: null,
     mailPollRunning: false,
     mailPollToken: null,
+    mailPollResendCount: 0,
+    mailPollCycleStartedAt: null,
     mailOtpRequestedAt: null,
     currentPhone: null,
     phoneError: null,
@@ -1051,6 +1058,8 @@ function launchJob(job, options = {}) {
   job.runId = runId;
   job.runMode = mode;
   job.mailOtpRequestedAt = null;
+  job.mailPollResendCount = 0;
+  job.mailPollCycleStartedAt = null;
   const args = mode === "refresh"
     ? [
         PROTOCOL_SCRIPT,
@@ -2580,6 +2589,8 @@ async function submitJobInput(job, body, options = {}) {
   } else if (action === "resend_email") {
     requireStage(job, "email_otp");
     stopMailPolling(job);
+    job.mailPollResendCount = 0;
+    job.mailPollCycleStartedAt = null;
     job.parserTail = "";
     inputValue = "r";
     setStage(job, "working", "正在重新发送邮箱验证码");
@@ -3303,12 +3314,13 @@ function scheduleSub2ApiMonitor() {
   sub2ApiMonitorTimer.unref?.();
 }
 
-async function runSub2ApiMonitor(trigger = "scheduled") {
+async function runSub2ApiMonitor(trigger = "scheduled", options = {}) {
   if (!sub2ApiMonitorConfig?.enabled) throw httpError(409, "Sub2API 号池监控未启用");
   if (sub2ApiMonitorPromise) {
     console.log(`[monitor] run=${sub2ApiMonitorRun} trigger=${trigger} stage=join`);
     return sub2ApiMonitorPromise;
   }
+  const includeIneligible = trigger === "manual" && options?.includeIneligible === true;
   const config = { ...sub2ApiMonitorConfig, groupIds: [...sub2ApiMonitorConfig.groupIds] };
   // 一轮内统一使用开始时的北京时间和账号年龄，避免跨时段或远端分页导致窗口不一致。
   const monitorNow = Date.now();
@@ -3328,9 +3340,10 @@ async function runSub2ApiMonitor(trigger = "scheduled") {
       phase = next;
       phaseStart = now;
     };
-    log("start", `at=${new Date(monitorNow).toISOString()} groups=${config.groupIds.length} next=sync`);
+    log("start", `at=${new Date(monitorNow).toISOString()} groups=${config.groupIds.length} includeIneligible=${includeIneligible ? 1 : 0} next=sync`);
     const summary = {
       trigger,
+      includeIneligible,
       checked: 0,
       matched: 0,
       started: 0,
@@ -3403,7 +3416,7 @@ async function runSub2ApiMonitor(trigger = "scheduled") {
           await reloadMissingJobCredentials(job);
           credentialsMs += performance.now() - credentialsStart;
           const eligibility = getAutoRepairEligibility(job);
-          if (!eligibility.eligible) {
+          if (!includeIneligible && !eligibility.eligible) {
             summary.ineligible += accounts.length;
             return;
           }
@@ -3412,7 +3425,12 @@ async function runSub2ApiMonitor(trigger = "scheduled") {
           const enqueueStart = performance.now();
           await forceReloginJob(job, {}, { autoRepair: operation });
           enqueueMs += performance.now() - enqueueStart;
-          appendJobLog(job, `[monitor] Sub2API 号池发现 ${accounts.length} 条需要重新登录的账号记录，已自动加入重新登录并授权队列。\n`);
+          appendJobLog(
+            job,
+            includeIneligible
+              ? `[monitor] 全量手动巡检发现 ${accounts.length} 条需要重新登录的账号记录，已加入重新登录并授权队列。\n`
+              : `[monitor] Sub2API 号池发现 ${accounts.length} 条需要重新登录的账号记录，已自动加入重新登录并授权队列。\n`,
+          );
           const metadataStart = performance.now();
           await saveJobMetadata(job);
           metadataMs += performance.now() - metadataStart;
@@ -4316,10 +4334,19 @@ function scheduleInputWaitTimeout(job) {
   job.inputWaitTimer = setTimeout(() => {
     void withEmailJobLock(job.email, async () => {
       if (job.status !== status || job.runId !== runId || !job.child) return;
-      // 取消不会改动自动修复资格，巡检仍可再次自动登录
       const minutes = Math.round(INPUT_WAIT_TIMEOUT_MS / 60_000 * 10) / 10;
       job.lastError = `等待输入超过 ${minutes} 分钟，已自动取消任务以释放并发`;
-      appendJobLog(job, `[timeout] 等待 ${status} 输入超过 ${minutes} 分钟，自动取消任务。\n`);
+      if (job.runMode === "full") {
+        // 手动输入超时后标记为不可自动修复，避免后台巡检重复触发无人值守的人工输入流程
+        job.lastAuthAutomated = false;
+        job.lastAuthAutomationReason = `等待手动输入 ${status} 超时（${minutes} 分钟），需人工处理`;
+        job.awaitingFirstLogin = false;
+        job.authAutomationAttempt = null;
+      }
+      appendJobLog(
+        job,
+        `[timeout] 等待 ${status} 输入超过 ${minutes} 分钟，自动取消任务${job.runMode === "full" ? "并标记为不可自动修复" : ""}。\n`,
+      );
       await cancelJob(job);
     }).catch(() => {});
   }, INPUT_WAIT_TIMEOUT_MS);
@@ -4653,6 +4680,8 @@ async function syncCompletedOutputs(force = false) {
           mailApiError: null,
           mailPollRunning: false,
           mailPollToken: null,
+          mailPollResendCount: 0,
+          mailPollCycleStartedAt: null,
           currentPhone: metadata.sms_number || metadata.luban_number || null,
           phoneError: null,
           restartRequired: false,
@@ -4748,6 +4777,8 @@ async function syncCompletedOutputs(force = false) {
           mailApiError: null,
           mailPollRunning: false,
           mailPollToken: null,
+          mailPollResendCount: 0,
+          mailPollCycleStartedAt: null,
           currentPhone: checkpoint.oauth?.phone || metadata.sms_number || metadata.luban_number || null,
           phoneError: null,
           restartRequired: false,
@@ -4840,6 +4871,8 @@ async function syncCompletedOutputs(force = false) {
           mailApiError: null,
           mailPollRunning: false,
           mailPollToken: null,
+          mailPollResendCount: 0,
+          mailPollCycleStartedAt: null,
           currentPhone: metadata.sms_number || null,
           phoneError: null,
           restartRequired: restoredStatus === "reauth_required",
@@ -5922,11 +5955,21 @@ async function loadMailboxBaseline(job) {
 
 async function beginMailPolling(job) {
   if (!mailApiUrlForJob(job) || job.mailPollRunning || job.status !== "email_otp") return;
+  clearTimeout(job.inputWaitTimer);
+  job.inputWaitTimer = null;
   job.mailPollRunning = true;
   job.mailStatus = "polling";
   job.mailApiError = null;
+  const runId = job.runId;
   const pollToken = crypto.randomUUID();
   const startedAt = Date.now();
+  if (!job.mailPollCycleStartedAt) job.mailPollCycleStartedAt = startedAt;
+  const roundDeadline = startedAt + MAIL_POLL_ROUND_TIMEOUT_MS;
+  const totalDeadline = Math.max(
+    startedAt + MAIL_POLL_INTERVAL_MS,
+    job.mailPollCycleStartedAt + MAIL_POLL_TIMEOUT_MS,
+  );
+  const deadline = Math.min(roundDeadline, totalDeadline);
   job.mailPollToken = pollToken;
   touch(job);
 
@@ -5934,17 +5977,21 @@ async function beginMailPolling(job) {
     while (
       job.mailPollToken === pollToken &&
       job.status === "email_otp" &&
+      job.runId === runId &&
       job.child &&
-      Date.now() - startedAt < MAIL_POLL_TIMEOUT_MS
+      Date.now() < deadline
     ) {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) break;
       try {
         const candidates = filterMailboxOtpCandidatesByRequestTime(
           await fetchMailboxOtpCandidates(mailApiUrlForJob(job), {
             request: mailRequestForJob(job),
+            timeoutMs: Math.min(MAIL_FETCH_TIMEOUT_MS, Math.max(200, remainingMs)),
           }),
           job.mailOtpRequestedAt,
         );
-        if (job.mailPollToken !== pollToken || job.status !== "email_otp" || !job.child) return;
+        if (job.mailPollToken !== pollToken || job.status !== "email_otp" || job.runId !== runId || !job.child) return;
         const unseen = candidates.filter((candidate) => !job.mailSeenCandidateKeys.has(candidate.key));
         let fresh = unseen.find((candidate) => candidate.score >= 12);
         if (!fresh) {
@@ -5957,6 +6004,8 @@ async function beginMailPolling(job) {
         if (fresh) {
           job.mailSeenCandidateKeys.add(fresh.key);
           job.mailCandidateCounts.delete(fresh.key);
+          job.mailPollResendCount = 0;
+          job.mailPollCycleStartedAt = null;
           job.mailStatus = "found";
           markAuthorizationRequirement(job, "emailOtp");
           markAuthorizationAutomatic(job, "emailOtp");
@@ -5967,26 +6016,66 @@ async function beginMailPolling(job) {
           return;
         }
       } catch (error) {
-        if (job.mailPollToken !== pollToken) return;
+        if (job.mailPollToken !== pollToken || job.status !== "email_otp" || job.runId !== runId) return;
         job.mailStatus = "error";
         job.mailApiError = safeMailError(error);
         touch(job);
       }
-      await delay(MAIL_POLL_INTERVAL_MS);
+      const sleepMs = Math.min(MAIL_POLL_INTERVAL_MS, Math.max(0, deadline - Date.now()));
+      if (sleepMs > 0) await delay(sleepMs);
     }
 
-    if (job.mailPollToken === pollToken && job.status === "email_otp") {
-      job.mailStatus = "timeout";
-      job.mailApiError = "自动收码等待超时，请手动输入或重新发送";
-      job.prompt = "自动收码等待超时，请手动输入邮箱验证码";
-      touch(job);
+    if (job.mailPollToken === pollToken && job.status === "email_otp" && job.runId === runId && job.child) {
+      await withEmailJobLock(job.email, async () => {
+        if (job.mailPollToken !== pollToken || job.status !== "email_otp" || job.runId !== runId || !job.child) return;
+        // 1. First timeout triggers one automatic email OTP resend; second timeout fails the job directly.
+        if ((job.mailPollResendCount || 0) < MAIL_POLL_MAX_RESENDS) {
+          job.mailPollResendCount = (job.mailPollResendCount || 0) + 1;
+          job.mailPollRunning = false;
+          job.mailPollToken = null;
+          job.mailStatus = "polling";
+          job.mailApiError = null;
+          job.parserTail = "";
+          const roundSeconds = Math.round(MAIL_POLL_ROUND_TIMEOUT_MS / 1_000 * 10) / 10;
+          appendJobLog(
+            job,
+            `[mail] 自动收码超过 ${roundSeconds} 秒未收到验证码，正在自动重发邮箱验证码（${job.mailPollResendCount}/${MAIL_POLL_MAX_RESENDS}）。\n`,
+          );
+          setStage(job, "working", "自动收码超时，正在重发邮箱验证码");
+          job.child.stdin.write("r\n");
+          return;
+        }
+
+        const timeoutMessage = "自动收码超时，重发邮箱验证码后仍未收到验证码";
+        job.mailPollRunning = false;
+        job.mailPollToken = null;
+        job.mailPollCycleStartedAt = null;
+        job.mailStatus = "timeout";
+        job.mailApiError = timeoutMessage;
+        appendJobLog(job, `[mail] ${timeoutMessage}，判定任务失败。\n`);
+        const child = job.child;
+        const mode = job.runMode;
+        job.runId = crypto.randomUUID();
+        job.queueRunId = null;
+        job.child = null;
+        child?.kill("SIGTERM");
+        if (mode === "password_add") {
+          restorePasswordAddFailure(job, timeoutMessage);
+        } else if (mode === "totp_setup") {
+          restoreTotpSetupFailure(job, timeoutMessage);
+        } else {
+          failJob(job, timeoutMessage);
+          await finishSub2ApiAutoRepairFailure(job);
+          await saveJobMetadata(job);
+        }
+        scheduleQueuedJobs();
+      });
     }
   } finally {
     if (job.mailPollToken === pollToken) {
       job.mailPollRunning = false;
       job.mailPollToken = null;
       touch(job);
-      if (job.runMode === "full" && job.status === "email_otp" && job.child) armInputWaitTimeout(job);
     }
   }
 }

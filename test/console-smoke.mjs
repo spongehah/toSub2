@@ -1195,6 +1195,50 @@ try {
   assert.equal(blockedCheck.result.started, 0);
   assert.equal(blockedCheck.result.blocked, 1);
 
+  remoteErrorAccounts = [
+    ...remoteErrorAccounts,
+    {
+      id: 95,
+      name: "oauth---wrong-email-otp-console@example.com",
+      platform: "openai",
+      type: "oauth",
+      status: "error",
+      error_message: "token invalid",
+      credentials: { email: "wrong-email-otp-console@example.com" },
+      group_ids: [7],
+    },
+  ];
+  const standardManualCheck = await fetch(`${baseUrl}/api/sub2api/monitor/check`, {
+    method: "POST",
+    headers,
+  }).then((response) => response.json());
+  assert.equal(standardManualCheck.result.started, 0);
+  assert.equal(standardManualCheck.result.blocked, 1);
+  assert.equal(standardManualCheck.result.ineligible, 1);
+
+  const fullManualCheckResponse = await fetch(`${baseUrl}/api/sub2api/monitor/check`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ includeIneligible: true }),
+  });
+  const fullManualCheckText = await fullManualCheckResponse.text();
+  assert.equal(fullManualCheckResponse.status, 200, fullManualCheckText);
+  const fullManualCheck = JSON.parse(fullManualCheckText);
+  assert.equal(fullManualCheck.result.includeIneligible, true);
+  assert.equal(fullManualCheck.result.started, 1);
+  assert.equal(fullManualCheck.result.blocked, 1);
+  assert.equal(fullManualCheck.result.ineligible, 0);
+  await waitForJob(headers, wrongEmailOtpJobId, (value) => value.attempt > manuallyVerifiedJob.attempt);
+  const fullManualLogs = await fetch(`${baseUrl}/api/jobs/${wrongEmailOtpJobId}/logs`, { headers }).then((response) => response.json());
+  assert.match(fullManualLogs.logs, /全量手动巡检发现/);
+  const cancelFullManualResponse = await fetch(`${baseUrl}/api/jobs/${wrongEmailOtpJobId}/cancel`, {
+    method: "POST",
+    headers,
+    body: "{}",
+  });
+  assert.equal(cancelFullManualResponse.status, 200, await cancelFullManualResponse.text());
+  await waitForJob(headers, wrongEmailOtpJobId, (value) => value.status === "canceled");
+
   const directRiskResponse = await fetch(`${baseUrl}/api/jobs`, {
     method: "POST",
     headers,

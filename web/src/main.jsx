@@ -503,12 +503,16 @@ function App() {
     }
   }
 
-  async function checkSub2ApiMonitorNow() {
+  async function checkSub2ApiMonitorNow(options = {}) {
     if (!sub2apiMonitorStatus.enabled || sub2apiMonitorChecking) return;
+    const includeIneligible = options?.includeIneligible === true;
     setSub2apiMonitorChecking(true);
     setSub2apiSettingsError("");
     try {
-      const data = await apiFetch(token, "/api/sub2api/monitor/check", { method: "POST" });
+      const data = await apiFetch(token, "/api/sub2api/monitor/check", {
+        method: "POST",
+        ...(includeIneligible ? { body: JSON.stringify({ includeIneligible: true }) } : {}),
+      });
       setSub2apiMonitorStatus(data);
       setUploadNotice(formatMonitorResult(data.result));
       setError("");
@@ -1258,15 +1262,29 @@ function App() {
             </span>
           )}
           {features.sub2apiMonitor && sub2apiMonitorStatus.enabled && (
-            <button
-              type="button"
-              className="icon-button monitor-check-button"
-              onClick={checkSub2ApiMonitorNow}
-              disabled={sub2apiMonitorChecking || sub2apiMonitorStatus.running}
-              title="立即检查 Sub2API 异常账号"
-            >
-              <RefreshCw className={sub2apiMonitorChecking || sub2apiMonitorStatus.running ? "spin" : ""} size={16} />
-            </button>
+            <>
+              <button
+                type="button"
+                className="icon-button monitor-check-button"
+                onClick={() => checkSub2ApiMonitorNow()}
+                disabled={sub2apiMonitorChecking || sub2apiMonitorStatus.running}
+                title="立即检查 Sub2API 异常账号"
+              >
+                <RefreshCw className={sub2apiMonitorChecking || sub2apiMonitorStatus.running ? "spin" : ""} size={16} />
+              </button>
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={() => checkSub2ApiMonitorNow({ includeIneligible: true })}
+                disabled={sub2apiMonitorChecking || sub2apiMonitorStatus.running}
+                title="全量手动巡检：检查 Sub2API 异常账号，不受“不可自动修复”限制"
+              >
+                {sub2apiMonitorChecking || sub2apiMonitorStatus.running
+                  ? <LoaderCircle className="spin" size={16} />
+                  : <RefreshCw size={16} />}
+                全量手动巡检
+              </button>
+            </>
           )}
           <button type="button" className="secondary-button provider-settings-button" onClick={openSub2ApiSettings} disabled={!token}>
             <Settings2 size={16} />配置
@@ -1975,9 +1993,20 @@ function App() {
                 {sub2apiGroupsLoading ? <LoaderCircle className="spin" size={16} /> : <RotateCcw size={16} />}读取配置
               </button>
               {features.sub2apiMonitor && sub2apiMonitorStatus.enabled && (
-                <button type="button" className="secondary-button" onClick={checkSub2ApiMonitorNow} disabled={sub2apiMonitorChecking || sub2apiMonitorStatus.running}>
-                  {sub2apiMonitorChecking || sub2apiMonitorStatus.running ? <LoaderCircle className="spin" size={16} /> : <RefreshCw size={16} />}立即检查
-                </button>
+                <>
+                  <button type="button" className="secondary-button" onClick={() => checkSub2ApiMonitorNow()} disabled={sub2apiMonitorChecking || sub2apiMonitorStatus.running}>
+                    {sub2apiMonitorChecking || sub2apiMonitorStatus.running ? <LoaderCircle className="spin" size={16} /> : <RefreshCw size={16} />}立即检查
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={() => checkSub2ApiMonitorNow({ includeIneligible: true })}
+                    disabled={sub2apiMonitorChecking || sub2apiMonitorStatus.running}
+                    title="不受“不可自动修复”限制，对不可自动修复的异常账号也发起重新登录"
+                  >
+                    {sub2apiMonitorChecking || sub2apiMonitorStatus.running ? <LoaderCircle className="spin" size={16} /> : <RefreshCw size={16} />}全量手动巡检
+                  </button>
+                </>
               )}
               <span className="dialog-actions-spacer" />
               <button type="button" className="cancel-button" onClick={() => setSub2apiSettingsOpen(false)} disabled={sub2apiSettingsSaving}>取消</button>
