@@ -206,6 +206,101 @@ assert.equal(
 );
 assert.equal(configuredMailboxCandidates[0].code, "752941");
 
+// 1. Verify data:text/...;base64 Data URI decoding and email-address 6-digit exclusion.
+const dataUriHtml = Buffer.from(
+  "<p>Account furmanheritage640792@outlook.com: Enter this temporary verification code to continue: 578669.</p>",
+  "utf8",
+).toString("base64");
+const dataUriCandidates = extractMailboxOtpCandidates(JSON.stringify({
+  email: "furmanheritage640792@outlook.com",
+  message: {
+    id: 590972,
+    subject: "Your temporary ChatGPT login code",
+    received_at: "2026-12-29T19:14:55+08:00",
+    body: `data:text/html;charset=utf-8;base64,${dataUriHtml}`,
+  },
+}));
+assert.deepEqual(dataUriCandidates.map(({ code }) => code), ["578669"]);
+
+// 2. Verify dynamic HTML inbox follow-up (/message/<id>/... + /json/ timezone normalization + 5-item cap).
+const swyelFetchedUrls = [];
+const swyelHtml = [
+  "<!doctype html><html><body>",
+  "<div class=\"muted\">接口：将网址中的 <span class=\"mono\">messages</span> 改为 <span class=\"mono\">json</span>，可获取最新邮件的 JSON。</div>",
+  "<div class=\"list\" id=\"message-list\">",
+  "<a class=\"item active\" href=\"#mail-590995\" data-id=\"590995\"><div class=\"subject\">New sign-in to your OpenAI account</div></a>",
+  "<a class=\"item\" href=\"#mail-590972\" data-id=\"590972\"><div class=\"subject\">Your temporary ChatGPT login code</div></a>",
+  "<a class=\"item\" href=\"#mail-590429\" data-id=\"590429\"><div class=\"subject\">Old code 1</div></a>",
+  "<a class=\"item\" href=\"#mail-590311\" data-id=\"590311\"><div class=\"subject\">Old code 2</div></a>",
+  "<a class=\"item\" href=\"#mail-590144\" data-id=\"590144\"><div class=\"subject\">Old code 3</div></a>",
+  "<a class=\"item\" href=\"#mail-590054\" data-id=\"590054\"><div class=\"subject\">Should be capped at 5</div></a>",
+  "</div>",
+  "<script>var detailBase='/message/';var detailSuffix='/tok/furmanheritage640792@outlook.com';</script>",
+  "</body></html>",
+].join("");
+const swyelCandidates = await fetchMailboxOtpCandidates(
+  "https://mail.example/messages/tok/furmanheritage640792@outlook.com",
+  {
+    fetchImpl: async (targetUrl) => {
+      swyelFetchedUrls.push(String(targetUrl));
+      if (targetUrl === "https://mail.example/messages/tok/furmanheritage640792@outlook.com") {
+        return new Response(swyelHtml, { status: 200, headers: { "content-type": "text/html; charset=utf-8" } });
+      }
+      if (targetUrl === "https://mail.example/json/tok/furmanheritage640792@outlook.com") {
+        return new Response(JSON.stringify({
+          email: "furmanheritage640792@outlook.com",
+          has_message: true,
+          message: {
+            id: 590995,
+            subject: "New sign-in to your OpenAI account",
+            received_at: "2026-12-29T19:15:59+08:00",
+            body: "New sign-in details for your OpenAI account.",
+          },
+        }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (targetUrl === "https://mail.example/message/590995/tok/furmanheritage640792@outlook.com") {
+        return new Response(JSON.stringify({
+          subject: "New sign-in to your OpenAI account",
+          receivedAt: "2026-12-29 19:15:59",
+          body: "New sign-in details for your OpenAI account.",
+        }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (targetUrl === "https://mail.example/message/590972/tok/furmanheritage640792@outlook.com") {
+        return new Response(JSON.stringify({
+          subject: "Your temporary ChatGPT login code",
+          receivedAt: "2026-12-29 19:14:55",
+          body: `data:text/html;charset=utf-8;base64,${dataUriHtml}`,
+        }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return new Response(JSON.stringify({ subject: "Other", receivedAt: "2026-12-29 18:00:00", body: "No code" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    },
+  },
+);
+assert.equal(swyelCandidates.length, 1);
+assert.equal(swyelCandidates[0].code, "578669");
+assert.equal(swyelCandidates[0].receivedAt, Date.parse("2026-12-29T19:14:55+08:00"));
+assert.ok(!swyelFetchedUrls.some((url) => url.includes("/message/590054/")));
+
+// 3. Verify same-origin guard prevents cross-origin detail fetches.
+const crossOriginFetchedUrls = [];
+const crossOriginCandidates = await fetchMailboxOtpCandidates(
+  "https://mail.example/messages/tok/user@example.com",
+  {
+    fetchImpl: async (targetUrl) => {
+      crossOriginFetchedUrls.push(String(targetUrl));
+      return new Response(
+        '<!doctype html><html><body><a class="item" data-id="1">Mail</a><script>var detailBase="https://evil.example/message/";var detailSuffix="/tok";</script></body></html>',
+        { status: 200, headers: { "content-type": "text/html" } },
+      );
+    },
+  },
+);
+assert.deepEqual(crossOriginCandidates, []);
+assert.deepEqual(crossOriginFetchedUrls, ["https://mail.example/messages/tok/user@example.com"]);
+
 assert.throws(() => createSmsProvider("unknown", {}), /受支持/);
 
 console.log("sms provider tests passed");

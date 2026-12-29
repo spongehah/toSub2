@@ -133,11 +133,12 @@ export class TlsFingerprintTransport {
     }
     const maxAttempts = 1;
     if (!canRotate) {
-      console.log("[proxy] 未检测到可轮换的会话编号，仅检测当前代理 1 次");
+      console.log(`[proxy] 未检测到可轮换的会话编号，仅检测当前代理 1 次${formatProxyTag(template)}`);
     }
     let lastError = null;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       const proxy = canRotate ? rotateProxySession(template) : template;
+      const proxyTag = formatProxyTag(proxy);
       if (canRotate) {
         this.remainingProxySessionAttempts -= 1;
       }
@@ -155,22 +156,23 @@ export class TlsFingerprintTransport {
         if (canRotate) console.log(`[proxy-session-attempt] ${randomUUID()}`);
         const challenge = response.headers.get("cf-mitigated") || response.headers.get("x-cf-mitigated");
         if (response.status >= 200 && response.status < 400 && !challenge) {
-          console.log(`[proxy] 代理检测通过（第 ${attempt} 次，出口会话 ${maskSession(proxy)}）`);
+          const endpoint = formatProxyHostPort(proxy);
+          console.log(`[proxy] 代理检测通过（${endpoint ? `${endpoint}，` : ""}第 ${attempt} 次，出口会话 ${maskSession(proxy)}）`);
           return proxy;
         }
         lastError = new Error(`HTTP ${response.status}${challenge ? "，返回安全校验页面" : ""}`);
         if (canRotate) {
-          console.log(`[proxy] 本次代理检测失败：${lastError.message}，等待更换会话`);
+          console.log(`[proxy] 本次代理检测失败${proxyTag}：${lastError.message}，等待更换会话`);
         } else {
-          console.log(`[proxy] 代理检测失败：${lastError.message}`);
+          console.log(`[proxy] 代理检测失败${proxyTag}：${lastError.message}`);
         }
       } catch (error) {
         lastError = error;
         if (canRotate) {
-          console.log(`[proxy] 本次代理连接失败：${redactProxyError(error.message)}，等待更换会话`);
+          console.log(`[proxy] 本次代理连接失败${proxyTag}：${redactProxyError(error.message)}，等待更换会话`);
           throw new Error(`PROXY_CONNECTION_RETRY: ${redactProxyError(error.message)}`);
         } else {
-          console.log(`[proxy] 代理连接失败：${redactProxyError(error.message)}`);
+          console.log(`[proxy] 代理连接失败${proxyTag}：${redactProxyError(error.message)}`);
         }
       }
     }
@@ -239,9 +241,10 @@ export class TlsFingerprintTransport {
         }
       }
       if (!options.retryRiskControl || !isRiskControlResult(result)) break;
+      const proxyTag = formatProxyTag(this.configuredProxy);
       if (!this.hasConfiguredProxy() || retries >= this.sameProxyRiskRetries) {
         if (this.hasConfiguredProxy() && retries > 0) {
-          console.log(`[proxy] 同一代理连续重试 ${retries} 次仍触发安全校验，准备更换代理会话。`);
+          console.log(`[proxy] 同一代理${proxyTag}连续重试 ${retries} 次仍触发安全校验，准备更换代理会话。`);
         }
         throw new Error(
           `PROXY_RISK_CONTROL: ${method} ${safeRequestTarget(url)} returned HTTP ${Number(result.status)} ` +
@@ -250,7 +253,7 @@ export class TlsFingerprintTransport {
       }
       retries += 1;
       console.log(
-        `[proxy] 当前代理出口触发安全校验，保持同一代理重试 ${retries}/${this.sameProxyRiskRetries}。`,
+        `[proxy] 当前代理出口${proxyTag}触发安全校验，保持同一代理重试 ${retries}/${this.sameProxyRiskRetries}。`,
       );
       if (this.sameProxyRiskRetryDelayMs > 0) await delay(this.sameProxyRiskRetryDelayMs);
     }
@@ -586,6 +589,37 @@ function safeRequestTarget(url) {
 
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// Format a proxy URL as host:port (with protocol default port fallback) without leaking credentials.
+export function formatProxyHostPort(proxyUrl) {
+  const raw = String(proxyUrl || "").trim();
+  if (!raw) return "";
+  try {
+    const parsed = new URL(raw);
+    if (!parsed.hostname) return "";
+    const port = parsed.port || defaultPortForProxyProtocol(parsed.protocol);
+    return port ? `${parsed.hostname}:${port}` : parsed.hostname;
+  } catch {
+    return "";
+  }
+}
+
+function defaultPortForProxyProtocol(protocol) {
+  switch (String(protocol || "").toLowerCase()) {
+    case "http:": return "80";
+    case "https:": return "443";
+    case "socks4:":
+    case "socks4a:":
+    case "socks5:":
+    case "socks5h:": return "1080";
+    default: return "";
+  }
+}
+
+function formatProxyTag(proxyUrl) {
+  const endpoint = formatProxyHostPort(proxyUrl);
+  return endpoint ? `（${endpoint}）` : "";
 }
 
 function maskSession(proxyUrl) {

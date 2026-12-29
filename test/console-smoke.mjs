@@ -1231,8 +1231,10 @@ try {
   );
   assert.equal(proxyRetryCompleted.canDownload, true);
   const proxyRetryLogs = await fetch(`${baseUrl}/api/jobs/${proxyRetryCreated.job.id}/logs`, { headers }).then((response) => response.json());
-  assert.match(proxyRetryLogs.logs, /正在检测第 1\/10 个新代理会话/);
+  assert.match(proxyRetryLogs.logs, /本次任务使用代理：proxy\.example:5000/);
+  assert.match(proxyRetryLogs.logs, /正在检测第 1\/10 个新代理会话（proxy\.example:5000）/);
   assert.match(proxyRetryLogs.logs, /正在检测第 3\/10 个新代理会话/);
+  assert.doesNotMatch(proxyRetryLogs.logs, /password@proxy\.example/);
 
   const proxyAlwaysResponse = await fetch(`${baseUrl}/api/jobs`, {
     method: "POST",
@@ -1261,6 +1263,7 @@ try {
   await waitForJob(headers, proxyConnectionCreated.job.id, (value) => value.status === "completed");
   const proxyConnectionLogs = await fetch(`${baseUrl}/api/jobs/${proxyConnectionCreated.job.id}/logs`, { headers })
     .then((response) => response.json());
+  assert.match(proxyConnectionLogs.logs, /代理（proxy\.example:5000）连接失败/);
   assert.match(proxyConnectionLogs.logs, /HTTP 检测次数仍为 0\/10；连接失败 1\/20/);
   assert.equal((proxyConnectionLogs.logs.match(/个新代理会话/g) || []).length, 1);
 

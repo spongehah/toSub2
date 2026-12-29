@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import {
   browserIdentityForTlsProfile,
   DirectTlsProfileProbe,
+  formatProxyHostPort,
   proxySupportsSessionRotation,
   rotateProxySession,
   TlsFingerprintTransport,
@@ -106,6 +107,13 @@ try {
   const fixed = "socks5h://user:password@proxy.example:5000";
   assert.equal(proxySupportsSessionRotation(fixed), false);
   assert.equal(rotateProxySession(fixed), fixed);
+  assert.equal(formatProxyHostPort("http://user:pass@1.2.3.4:1000"), "1.2.3.4:1000");
+  assert.equal(formatProxyHostPort("socks5h://u:p@proxy.example:5000"), "proxy.example:5000");
+  assert.equal(formatProxyHostPort("http://u:p@1.2.3.4:80"), "1.2.3.4:80");
+  assert.equal(formatProxyHostPort("https://u:p@proxy.example:443"), "proxy.example:443");
+  assert.equal(formatProxyHostPort("http://u:p@[::1]:7890"), "[::1]:7890");
+  assert.equal(formatProxyHostPort(""), "");
+  assert.equal(formatProxyHostPort("not-a-url"), "");
 
   const sameProxyRetry = new TlsFingerprintTransport({
     enabled: true,
@@ -131,11 +139,23 @@ try {
     };
   };
   await sameProxyRetry.configure(fixed);
-  const recoveredResponse = await sameProxyRetry.request("GET", "https://chatgpt.com/test", {
-    retryRiskControl: true,
-  });
+  const sameProxyLogs = [];
+  const originalConsoleLog = console.log;
+  let recoveredResponse;
+  console.log = (...args) => {
+    sameProxyLogs.push(args.join(" "));
+  };
+  try {
+    recoveredResponse = await sameProxyRetry.request("GET", "https://chatgpt.com/test", {
+      retryRiskControl: true,
+    });
+  } finally {
+    console.log = originalConsoleLog;
+  }
   assert.equal(recoveredResponse.status, 200);
   assert.equal(sameProxyRequests, 4, "the initial request plus three same-proxy retries should be allowed");
+  assert.ok(sameProxyLogs.some((line) => line.includes("proxy.example:5000")), "proxy retry log should include host:port");
+  assert.ok(sameProxyLogs.every((line) => !line.includes("password")), "proxy retry log must not leak proxy password");
 
   const exhaustedRetry = new TlsFingerprintTransport({
     enabled: true,

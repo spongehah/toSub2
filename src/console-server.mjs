@@ -18,7 +18,7 @@ import {
   validateMailApiUrl,
 } from "./mail-otp.mjs";
 import { createSmsProvider, publicSmsProviderDefinitions } from "./sms-providers.mjs";
-import { DirectTlsProfileProbe, proxySupportsSessionRotation, TlsFingerprintTransport } from "./tls-transport.mjs";
+import { DirectTlsProfileProbe, formatProxyHostPort, proxySupportsSessionRotation, TlsFingerprintTransport } from "./tls-transport.mjs";
 
 const DEFAULT_HOST = "127.0.0.1";
 const DEFAULT_PORT = 4399;
@@ -1095,6 +1095,10 @@ function launchJob(job, options = {}) {
         ...(!job.discardLoginCheckpoint ? ["--resume-checkpoint", job.checkpointPath] : []),
         "--verbose",
       ];
+  const effectiveProxyUrl = activeJobProxyUrl(job, mode);
+  if (effectiveProxyUrl) {
+    appendJobLog(job, `[proxy] 本次任务使用代理：${formatProxyHostPort(effectiveProxyUrl)}\n`);
+  }
   const child = spawn(process.execPath, args, {
     cwd: WORKSPACE_ROOT,
     env: {
@@ -1102,7 +1106,7 @@ function launchJob(job, options = {}) {
       CHATGPT_LOGIN_PASSWORD: job.password || "",
       CHATGPT_TOTP_SECRET: job.totpSecret || "",
       CHATGPT_NEW_PASSWORD: mode === "password_add" ? job.pendingNewPassword || "" : "",
-      CHATGPT_PROXY_URL: (mode === "full" && job.fallbackProxyUrl) || job.proxyUrl || "",
+      CHATGPT_PROXY_URL: effectiveProxyUrl,
       CHATGPT_PROXY_MAX_ATTEMPTS: String(Math.max(0, MAX_PROXY_RISK_RETRIES - (job.proxyRiskRetryCount || 0))),
       TOSUB2_TLS_PROFILE: effectiveTlsProfile(),
     },
@@ -1154,10 +1158,11 @@ async function handleChildClose(job, { code, signal, mode, runId }) {
   if (code === 0 && job.resultSaved && (await fileExists(job.outputPath))) {
     if (mode === "full" && job.fallbackProxyUrl) {
       // 兜底代理完成授权后才覆盖账号凭据，失败时保留原代理。
-      await saveStoredLoginCredentials(job.email, { ...job, proxyUrl: job.fallbackProxyUrl });
-      job.proxyUrl = job.fallbackProxyUrl;
+      const succeededFallbackProxy = job.fallbackProxyUrl;
+      await saveStoredLoginCredentials(job.email, { ...job, proxyUrl: succeededFallbackProxy });
+      job.proxyUrl = succeededFallbackProxy;
       job.fallbackProxyUrl = null;
-      appendJobLog(job, "[proxy] 备用代理授权成功，已更新账号代理配置。\n");
+      appendJobLog(job, `[proxy] 备用代理${formatProxyTag(succeededFallbackProxy)}授权成功，已更新账号代理配置。\n`);
     }
     job.attemptedProxyUrls = null;
     job.discardLoginCheckpoint = false;
@@ -1696,7 +1701,7 @@ function consumeOutput(job, rawText) {
     job.proxySessionAttemptIds.add(attemptId);
     job.proxyRiskRetryCount = Math.min(MAX_PROXY_RISK_RETRIES, (job.proxyRiskRetryCount || 0) + 1);
     job.proxyConnectionFailureCount = 0;
-    proxyAttemptNotices += `[proxy] 正在检测第 ${job.proxyRiskRetryCount}/${MAX_PROXY_RISK_RETRIES} 个新代理会话。\n`;
+    proxyAttemptNotices += `[proxy] 正在检测第 ${job.proxyRiskRetryCount}/${MAX_PROXY_RISK_RETRIES} 个新代理会话${formatProxyTag(activeJobProxyUrl(job))}。\n`;
     void saveJobMetadata(job).catch(() => {});
   }
   const text = `${proxyAttemptNotices}${sanitizeLog(rawText)}`
@@ -1945,6 +1950,15 @@ function consumeOutput(job, rawText) {
   touch(job);
 }
 
+function activeJobProxyUrl(job, mode = job.runMode || job.queuedMode || "full") {
+  return (mode === "full" && job.fallbackProxyUrl) || job.proxyUrl || "";
+}
+
+function formatProxyTag(proxyUrl) {
+  const endpoint = formatProxyHostPort(proxyUrl);
+  return endpoint ? `（${endpoint}）` : "";
+}
+
 async function selectNextJobProxy(job, mode) {
   if (mode !== "full") return false;
   job.attemptedProxyUrls ||= new Set([job.proxyUrl || ""]);
@@ -1955,6 +1969,7 @@ async function selectNextJobProxy(job, mode) {
       : "[proxy] 没有其他未尝试的可用代理，停止切换。\n");
     return false;
   }
+  const previousProxyTag = formatProxyTag(job.fallbackProxyUrl || job.proxyUrl);
   const proxyUrl = candidates[crypto.randomInt(candidates.length)];
   // 候选只在本轮使用，授权成功前不改变账号已保存的绑定。
   job.fallbackProxyUrl = proxyUrl;
@@ -1964,7 +1979,7 @@ async function selectNextJobProxy(job, mode) {
   job.proxyConnectionFailureCount = 0;
   job.proxySessionAttemptIds.clear();
   job.proxyAttemptParserTail = "";
-  appendJobLog(job, `[proxy] 当前代理网络重试已结束，随机切换代理 ${job.attemptedProxyUrls.size}/${MAX_JOB_PROXIES}（${new URL(proxyUrl).host}）。\n`);
+  appendJobLog(job, `[proxy] 当前代理${previousProxyTag}网络重试已结束，随机切换代理 ${job.attemptedProxyUrls.size}/${MAX_JOB_PROXIES}（${formatProxyHostPort(proxyUrl)}）。\n`);
   return true;
 }
 
@@ -2024,11 +2039,12 @@ async function restartAfterProxyRisk(job, options = {}) {
     job.phoneError = null;
     job.securityCheckRequired = false;
     job.restartRequired = false;
+    const proxyTag = formatProxyTag(proxyUrl);
     appendJobLog(
       job,
       options.connectionFailure
-        ? `[proxy] 代理连接失败，HTTP 检测次数仍为 ${job.proxyRiskRetryCount}/${MAX_PROXY_RISK_RETRIES}；连接失败 ${job.proxyConnectionFailureCount}/${MAX_PROXY_CONNECTION_FAILURES}。\n`
-        : `[proxy] 登录阶段触发安全校验，已使用 ${job.proxyRiskRetryCount}/${MAX_PROXY_RISK_RETRIES} 个代理会话，正在继续更换。\n`,
+        ? `[proxy] 代理${proxyTag}连接失败，HTTP 检测次数仍为 ${job.proxyRiskRetryCount}/${MAX_PROXY_RISK_RETRIES}；连接失败 ${job.proxyConnectionFailureCount}/${MAX_PROXY_CONNECTION_FAILURES}。\n`
+        : `[proxy] 登录阶段触发安全校验${proxyTag}，已使用 ${job.proxyRiskRetryCount}/${MAX_PROXY_RISK_RETRIES} 个代理会话，正在继续更换。\n`,
     );
     if (options.connectionFailure) {
       const retryDelay = Math.min(
@@ -2119,7 +2135,8 @@ async function restartAfterNetworkError(job, options = {}) {
     job.phoneError = null;
     job.securityCheckRequired = false;
     job.restartRequired = false;
-    if (!switched) appendJobLog(job, `[network] 网络连接错误，正在自动重试登录流程（${job.networkRetryCount}/${MAX_NETWORK_RETRIES}）。\n`);
+    const currentProxyTag = formatProxyTag(activeJobProxyUrl(job, mode));
+    if (!switched) appendJobLog(job, `[network] 网络连接错误，正在自动重试登录流程（${job.networkRetryCount}/${MAX_NETWORK_RETRIES}）${currentProxyTag}。\n`);
     job.status = "starting";
     job.prompt = switched
       ? `正在使用第 ${job.attemptedProxyUrls.size}/${MAX_JOB_PROXIES} 个代理重新登录`
@@ -5748,7 +5765,12 @@ async function updateJobProxy(job, proxyUrl) {
   job.fallbackProxyUrl = null;
   await saveStoredLoginCredentials(job.email, job);
   recordJobOperation(job, "proxy_update");
-  appendJobLog(job, "[proxy] 账号代理配置已更新。\n");
+  appendJobLog(
+    job,
+    proxyUrl
+      ? `[proxy] 账号代理配置已更新（${formatProxyHostPort(proxyUrl)}）。\n`
+      : "[proxy] 账号代理配置已清空（使用本机直连）。\n",
+  );
   if (isActive(job.status) && job.status !== "queued") {
     restartJobAfterConfigurationUpdate(job);
   } else {
